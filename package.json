@@ -1,0 +1,18 @@
+{
+  "name": "@prapeller/codex-acp",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Bundled ACP runtime for the JetBrains Codex ACP Plugin",
+  "license": "Apache-2.0",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/prapeller/codex-acp.git"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@agentclientprotocol/codex-acp": "2.13.0"
+  }
+}
