@@ -6,6 +6,7 @@ import com.intellij.ide.SelectInTarget;
 import com.intellij.ide.dnd.aware.DnDAwareTree;
 import com.intellij.ide.projectView.ProjectView;
 import com.intellij.ide.projectView.impl.AbstractProjectViewPane;
+import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.application.ReadAction;
 import com.intellij.openapi.fileEditor.FileEditorManager;
 import com.intellij.openapi.project.Project;
@@ -48,7 +49,7 @@ final class AcpProjectFiles {
             select(project, directory, file, request);
             return;
         }
-        files.refreshNioFiles(List.of(path), true, false, () -> SwingUtilities.invokeLater(() -> {
+        Runnable selectRefreshed = () -> SwingUtilities.invokeLater(() -> {
             if (!isCurrent(project, request)) {
                 return;
             }
@@ -59,7 +60,13 @@ final class AcpProjectFiles {
             if (refreshed != null) {
                 select(project, directory, refreshed, request);
             }
-        }));
+        });
+        var application = ApplicationManager.getApplication();
+        application.invokeLater(() -> {
+            if (isCurrent(project, request)) {
+                files.refreshNioFiles(List.of(path), true, false, selectRefreshed);
+            }
+        }, application.getDefaultModalityState());
     }
 
     private static boolean isCurrent(Project project, Object request) {

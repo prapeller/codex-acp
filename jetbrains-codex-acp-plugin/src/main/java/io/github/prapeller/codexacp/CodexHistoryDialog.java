@@ -477,7 +477,12 @@ final class CodexHistoryDialog extends DialogWrapper {
         title.putClientProperty("html.disable", true);
         title.setText((item.depth() == 0 ? "" : "└  ") + summary(session.title(), 75));
         title.setToolTipText("Session " + session.title());
-        var metadata = DATE.format(session.updatedAt()) + "  ·  " + summary(directory, 75)
+        var provider = switch (session.modelProvider()) {
+            case "", "openai" -> "Codex";
+            case "ollama" -> "Ollama";
+            default -> session.modelProvider();
+        };
+        var metadata = DATE.format(session.updatedAt()) + "  ·  Provider: " + provider + "  ·  " + summary(directory, 75)
                 + (session.archived() ? "  ·  Archived" : "");
         if (group.isSelected() && item.depth() != 0) {
             var projectId = currentProject(session);

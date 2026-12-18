@@ -1,43 +1,51 @@
 package io.github.prapeller.codexacp;
 
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
 import com.intellij.ide.BrowserUtil;
 import com.intellij.openapi.diagnostic.Logger;
 import com.intellij.openapi.project.Project;
-import com.intellij.openapi.ui.DialogWrapper;
 import com.intellij.openapi.vfs.LocalFileSystem;
 import com.intellij.ui.JBColor;
 import com.intellij.ui.components.ActionLink;
 import com.intellij.ui.components.JBCheckBox;
 import com.intellij.ui.components.JBLabel;
+import com.intellij.ui.components.JBPasswordField;
 import com.intellij.ui.components.JBScrollPane;
 import com.intellij.ui.components.JBTextArea;
 import com.intellij.ui.components.JBTextField;
 import com.intellij.util.ui.JBUI;
 
-import javax.swing.Action;
 import javax.swing.BorderFactory;
 import javax.swing.BoxLayout;
 import javax.swing.JButton;
 import javax.swing.JComboBox;
+import javax.swing.DefaultListCellRenderer;
 import javax.swing.JComponent;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
+import javax.swing.Scrollable;
 import javax.swing.SwingUtilities;
+import javax.swing.text.View;
 import java.awt.BorderLayout;
 import java.awt.Dimension;
 import java.awt.Font;
 import java.awt.GridLayout;
-import java.awt.event.ActionEvent;
-import java.awt.event.ActionListener;
+import java.awt.Rectangle;
+import java.awt.event.ComponentAdapter;
+import java.awt.event.ComponentEvent;
 import java.awt.event.HierarchyEvent;
+import java.math.BigDecimal;
 import java.net.URI;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BiConsumer;
@@ -52,18 +60,30 @@ final class AcpApproval {
     private static final String PERMISSION = "session/request_permission";
     private static final JBColor APPROVE_BACKGROUND = new JBColor(0x2d6dc5, 0x3e76c4);
     private final Project project;
+    private final JComponent chat;
     private final Supplier<Path> sourceDirectory;
     private final BiConsumer<String, AcpDiff> publishDiff;
-    private final JPanel inline = new JPanel(new BorderLayout(0, JBUI.scale(4)));
+    private final JPanel inline = new JPanel(new BorderLayout(0, JBUI.scale(4))) {
+        @Override public Dimension getPreferredSize() {
+            var size = super.getPreferredSize();
+            int height = chat.getHeight();
+            if (requestScroll != null && height > 0) {
+                int limit = Math.max(getMinimumSize().height, height * 7 / 10);
+                size.height = Math.min(size.height, limit);
+            }
+            return size;
+        }
+    };
     private final ArrayDeque<Request> waiting = new ArrayDeque<>();
     private final HashMap<String, Path> approvedNewFiles = new HashMap<>();
     private boolean closed;
     private Request active;
-    private DialogWrapper dialog;
     private Runnable previewOnShow;
+    private JBScrollPane requestScroll;
 
-    AcpApproval(Project project, Supplier<Path> sourceDirectory, BiConsumer<String, AcpDiff> publishDiff) {
+    AcpApproval(Project project, JComponent chat, Supplier<Path> sourceDirectory, BiConsumer<String, AcpDiff> publishDiff) {
         this.project = project;
+        this.chat = chat;
         this.sourceDirectory = sourceDirectory;
         this.publishDiff = publishDiff;
         inline.setOpaque(false);
@@ -74,12 +94,23 @@ final class AcpApproval {
                 openPendingPreview();
             }
         });
+        chat.addComponentListener(new ComponentAdapter() {
+            @Override public void componentResized(ComponentEvent event) {
+                if (requestScroll != null) {
+                    requestScroll.getViewport().getView().invalidate();
+                    requestScroll.invalidate();
+                    refreshPanel();
+                }
+            }
+        });
     }
 
     private record Request(String method, JsonObject params, CompletableFuture<JsonObject> response) {}
-    private record Choice(String value, String label, boolean approve) {
-        Choice(String value, String label) { this(value, label, false); }
+    private record Choice(String value, String label, boolean approve) {}
+    private record FormOption(String value, String label) {
+        @Override public String toString() { return label; }
     }
+    private record FormInput(JComponent component, Supplier<JsonElement> read) {}
 
     JComponent component() {
         return inline;
@@ -91,11 +122,26 @@ final class AcpApproval {
             return null;
         }
         var result = new CompletableFuture<JsonObject>();
+        var request = new Request(method, params, result);
+        result.whenComplete((response, failure) -> {
+            if (result.isCancelled()) {
+                SwingUtilities.invokeLater(() -> {
+                    if (active == request) {
+                        finish(request, cancel(method));
+                    } else {
+                        waiting.remove(request);
+                    }
+                });
+            }
+        });
         SwingUtilities.invokeLater(() -> {
+            if (result.isDone()) {
+                return;
+            }
             if (closed || project.isDisposed()) {
                 result.complete(cancel(method));
             } else {
-                waiting.add(new Request(method, params, result));
+                waiting.add(request);
                 showNext();
             }
         });
@@ -103,7 +149,13 @@ final class AcpApproval {
     }
 
     private void showNext() {
-        if (active != null || waiting.isEmpty() || closed) {
+        if (active != null || closed) {
+            return;
+        }
+        while (!waiting.isEmpty() && waiting.peekFirst().response().isDone()) {
+            waiting.removeFirst();
+        }
+        if (waiting.isEmpty()) {
             return;
         }
         var request = waiting.removeFirst();
@@ -112,7 +164,7 @@ final class AcpApproval {
             if (PERMISSION.equals(request.method())) {
                 showPermission(request);
             } else {
-                finish(request, elicit(request.params()));
+                showElicitation(request);
             }
         } catch (RuntimeException error) {
             LOG.debug("Could not show a Codex request", error);
@@ -125,8 +177,8 @@ final class AcpApproval {
             return;
         }
         active = null;
-        dialog = null;
         previewOnShow = null;
+        requestScroll = null;
         inline.setVisible(false);
         inline.removeAll();
         refreshPanel();
@@ -136,15 +188,12 @@ final class AcpApproval {
         }
     }
 
-    void cancelPermissions() {
-        waiting.removeIf(request -> {
-            if (!PERMISSION.equals(request.method())) {
-                return false;
-            }
+    void cancelRequests() {
+        for (var request : waiting) {
             request.response().complete(cancel(request.method()));
-            return true;
-        });
-        if (active != null && PERMISSION.equals(active.method())) {
+        }
+        waiting.clear();
+        if (active != null) {
             finish(active, cancel(active.method()));
         }
     }
@@ -152,17 +201,7 @@ final class AcpApproval {
     void close() {
         closed = true;
         approvedNewFiles.clear();
-        for (var request : waiting) {
-            request.response().complete(cancel(request.method()));
-        }
-        waiting.clear();
-        var currentDialog = dialog;
-        if (active != null) {
-            finish(active, cancel(active.method()));
-        }
-        if (currentDialog != null && !currentDialog.isDisposed()) {
-            currentDialog.close(DialogWrapper.CANCEL_EXIT_CODE);
-        }
+        cancelRequests();
     }
 
     private static JsonObject cancel(String method) {
@@ -265,58 +304,41 @@ final class AcpApproval {
             retryPreview.addActionListener(event -> openPreview.run());
         } else {
             var fallbackTitle = command.isBlank() ? "Codex Permission Request" : "Run command?";
-            var label = new JBLabel(fileEdit ? "Full diff unavailable" : title.isBlank() ? fallbackTitle : title);
-            label.putClientProperty("html.disable", true);
-            label.setFont(JBUI.Fonts.label().deriveFont(Font.BOLD));
-            inline.add(label, BorderLayout.NORTH);
+            addTitle(fileEdit ? "Full diff unavailable" : title.isBlank() ? fallbackTitle : title);
         }
         var detailsPanel = new JPanel(new BorderLayout(0, JBUI.scale(4)));
         detailsPanel.setOpaque(false);
         if (!command.isBlank()) {
-            var code = detailsArea(command, 4);
+            var code = wrappedText(command);
             AcpTranscript.styleCommandText(code);
+            code.setOpaque(true);
             code.getAccessibleContext().setAccessibleName("Command to approve");
-            detailsPanel.add(approvalTextScroll(code), BorderLayout.NORTH);
+            requestScroll = approvalScroll(code);
+            detailsPanel.add(requestScroll, BorderLayout.CENTER);
         }
         if (!details.toString().isBlank()) {
             var text = detailsArea(details.toString().strip(), 3);
             text.setFont(JBUI.Fonts.label());
             text.setOpaque(false);
-            detailsPanel.add(approvalTextScroll(text), BorderLayout.CENTER);
+            detailsPanel.add(approvalScroll(text), requestScroll == null ? BorderLayout.CENTER : BorderLayout.SOUTH);
         }
         if (detailsPanel.getComponentCount() != 0) {
             inline.add(detailsPanel, BorderLayout.CENTER);
         }
-        var grid = new GridLayout(0, 3, JBUI.scale(5), JBUI.scale(4));
-        var controls = new JPanel(grid) {
-            @Override public Dimension getPreferredSize() {
-                var parent = inline.getParent();
-                int width = parent == null ? 0 : parent.getWidth();
-                if (width > 0) {
-                    int columns = Math.clamp((width - JBUI.scale(26)) / JBUI.scale(112), 1, 3);
-                    grid.setColumns(Math.min(columns, Math.max(1, getComponentCount())));
-                }
-                return super.getPreferredSize();
-            }
-        };
-        controls.setOpaque(false);
+        var controls = requestButtons();
         for (var choice : choices) {
-            var button = new JButton(choice.label());
-            button.setToolTipText(choice.label());
             boolean approve = choice.approve();
-            if (approve) {
-                button.setBackground(APPROVE_BACKGROUND);
-                button.setForeground(JBColor.WHITE);
-                button.putClientProperty("JButton.backgroundColor", APPROVE_BACKGROUND);
-                button.putClientProperty("JButton.borderColor", APPROVE_BACKGROUND);
-                button.putClientProperty("JButton.textColor", JBColor.WHITE);
-                if (fileEdit) {
-                    button.setEnabled(false);
-                    approveButtons.add(button);
-                }
+            var button = approve ? primaryButton(choice.label()) : new JButton(choice.label());
+            button.setToolTipText(choice.label());
+            if (approve && fileEdit) {
+                button.setEnabled(false);
+                approveButtons.add(button);
             }
             button.addActionListener(event -> {
-                if (active == request && approve && diff != null && !toolCallId.isBlank()
+                if (active != request || request.response().isDone()) {
+                    return;
+                }
+                if (approve && diff != null && !toolCallId.isBlank()
                         && LocalFileSystem.getInstance().findFileByNioFile(diff.path()) == null) {
                     approvedNewFiles.put(toolCallId, diff.path());
                 }
@@ -333,8 +355,68 @@ final class AcpApproval {
         openPendingPreview();
     }
 
-    private static JBScrollPane approvalTextScroll(JBTextArea text) {
-        var scroll = new JBScrollPane(text, JScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED, JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
+    private void addTitle(String title) {
+        var label = new JBLabel(title);
+        label.putClientProperty("html.disable", true);
+        label.setFont(JBUI.Fonts.label().deriveFont(Font.BOLD));
+        inline.add(label, BorderLayout.NORTH);
+    }
+
+    private JPanel requestButtons() {
+        var grid = new GridLayout(0, 3, JBUI.scale(5), JBUI.scale(4));
+        var controls = new JPanel(grid) {
+            @Override public Dimension getPreferredSize() {
+                var parent = inline.getParent();
+                int width = parent == null ? 0 : parent.getWidth();
+                if (width > 0) {
+                    int columns = Math.clamp((width - JBUI.scale(26)) / JBUI.scale(112), 1, 3);
+                    grid.setColumns(Math.min(columns, Math.max(1, getComponentCount())));
+                }
+                return super.getPreferredSize();
+            }
+        };
+        controls.setOpaque(false);
+        return controls;
+    }
+
+    private static JButton primaryButton(String label) {
+        var button = new JButton(label);
+        button.setBackground(APPROVE_BACKGROUND);
+        button.setForeground(JBColor.WHITE);
+        button.putClientProperty("JButton.backgroundColor", APPROVE_BACKGROUND);
+        button.putClientProperty("JButton.borderColor", APPROVE_BACKGROUND);
+        button.putClientProperty("JButton.textColor", JBColor.WHITE);
+        return button;
+    }
+
+    private JBTextArea wrappedText(String text) {
+        var area = new JBTextArea(text, 0, 54) {
+            @Override public Dimension getPreferredSize() {
+                var size = super.getPreferredSize();
+                var chatInsets = chat.getInsets();
+                var approvalInsets = inline.getInsets();
+                var textInsets = getInsets();
+                int width = chat.getWidth() - chatInsets.left - chatInsets.right - approvalInsets.left
+                        - approvalInsets.right - textInsets.left - textInsets.right;
+                if (width > 0) {
+                    var view = getUI().getRootView(this);
+                    view.setSize(width, Integer.MAX_VALUE);
+                    size.height = (int) Math.ceil(view.getPreferredSpan(View.Y_AXIS)) + textInsets.top + textInsets.bottom;
+                }
+                return size;
+            }
+        };
+        area.setEditable(false);
+        area.setLineWrap(true);
+        area.setWrapStyleWord(true);
+        area.setFont(JBUI.Fonts.label());
+        area.setOpaque(false);
+        area.setCaretPosition(0);
+        return area;
+    }
+
+    private static JBScrollPane approvalScroll(JComponent content) {
+        var scroll = new JBScrollPane(content, JScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED, JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
         scroll.setBorder(JBUI.Borders.empty());
         scroll.setOpaque(false);
         scroll.getViewport().setOpaque(false);
@@ -392,88 +474,205 @@ final class AcpApproval {
         return result;
     }
 
-    private JsonObject elicit(JsonObject params) {
+    private void showElicitation(Request request) {
+        var params = request.params();
         var message = string(params, "message");
-        return switch (string(params, "mode")) {
+        switch (string(params, "mode")) {
             case "url" -> {
                 var url = URI.create(string(params, "url"));
                 if (!"https".equalsIgnoreCase(url.getScheme()) && !"http".equalsIgnoreCase(url.getScheme())) {
-                    yield object("action", "decline");
+                    finish(request, object("action", "decline"));
+                    return;
                 }
-                var answer = new DecisionDialog("Codex Sign-in or Authorization", message + "\n\n" + url,
-                        List.of(new Choice("accept", "Open Browser"), new Choice("decline", "Decline")), null);
-                dialog = answer;
-                if (answer.showAndGet() && "accept".equals(answer.selected)) {
+                var description = wrappedText(message.isBlank() ? url.toString() : message + "\n\n" + url);
+                showDecision(request, "Codex Sign-in or Authorization", description, "Open Browser", "Decline", () -> {
                     BrowserUtil.browse(url);
-                    yield object("action", "accept");
-                }
-                yield object("action", "decline");
+                    return object("action", "accept");
+                });
             }
-            case "form" -> form(params, message);
-            default -> object("action", "decline");
-        };
+            case "form" -> showForm(request, message);
+            default -> finish(request, object("action", "decline"));
+        }
     }
 
-    private JsonObject form(JsonObject params, String message) {
-        var schema = object(params, "requestedSchema");
+    private void showForm(Request request, String message) {
+        var schema = object(request.params(), "requestedSchema");
         var properties = object(schema, "properties");
-        var values = new JsonObject();
-        var components = new JPanel();
-        components.setLayout(new BoxLayout(components, BoxLayout.Y_AXIS));
-        var readFields = new ArrayList<Runnable>();
+        var components = new FormPanel();
+        var inputs = new LinkedHashMap<String, FormInput>();
+        boolean repeatedQuestion = properties != null && properties.asMap().values().stream()
+                .anyMatch(field -> field instanceof JsonObject property && message.strip().equals(string(property, "title").strip()));
+        if (!message.isBlank() && !repeatedQuestion) {
+            var description = wrappedText(message);
+            description.setAlignmentX(JComponent.LEFT_ALIGNMENT);
+            components.add(description);
+        }
         if (properties != null) {
             for (var entry : properties.entrySet()) {
                 if (entry.getValue() instanceof JsonObject field) {
                     var name = entry.getKey();
-                    var row = new JPanel(new BorderLayout(JBUI.scale(8), JBUI.scale(2)));
                     var title = string(field, "title");
-                    var label = new JBLabel(title.isBlank() ? name : title);
-                    label.putClientProperty("html.disable", true);
-                    row.add(label, BorderLayout.NORTH);
+                    var question = title.isBlank() ? name : title;
+                    var row = new JPanel(new BorderLayout(0, JBUI.scale(3)));
+                    row.setOpaque(false);
+                    row.setBorder(JBUI.Borders.emptyTop(5));
+                    row.setAlignmentX(JComponent.LEFT_ALIGNMENT);
+                    var label = wrappedText(question);
                     var description = string(field, "description");
                     if (!description.isBlank()) {
                         label.setToolTipText(description);
                     }
-                    var allowed = array(field, "enum");
-                    JComponent control;
-                    if (!allowed.isEmpty()) {
-                        var choices = new JComboBox<>(allowed.asList().stream().map(value -> value.getAsString()).toArray(String[]::new));
-                        readFields.add(() -> values.addProperty(name, (String) choices.getSelectedItem()));
-                        control = choices;
-                    } else if ("boolean".equals(string(field, "type"))) {
-                        var check = new JBCheckBox(title.isBlank() ? name : title);
-                        readFields.add(() -> values.addProperty(name, check.isSelected()));
-                        control = check;
-                    } else {
-                        var input = new JBTextField(string(field, "default"), 30);
-                        readFields.add(() -> {
-                            var text = input.getText();
-                            if ("integer".equals(string(field, "type"))) {
-                                values.addProperty(name, Long.parseLong(text));
-                            } else if ("number".equals(string(field, "type"))) {
-                                values.addProperty(name, Double.parseDouble(text));
-                            } else {
-                                values.addProperty(name, text);
-                            }
-                        });
-                        control = input;
-                    }
-                    label.setLabelFor(control);
-                    row.add(control, BorderLayout.CENTER);
+                    var input = formInput(field);
+                    input.component().getAccessibleContext().setAccessibleName(question);
+                    inputs.put(name, input);
+                    row.add(label, BorderLayout.NORTH);
+                    row.add(input.component(), BorderLayout.CENTER);
                     components.add(row);
                 }
             }
         }
-        var answer = new DecisionDialog("Codex Needs Your Input", message,
-                List.of(new Choice("accept", "Submit"), new Choice("decline", "Skip")), () -> components);
-        dialog = answer;
-        if (!answer.showAndGet() || !"accept".equals(answer.selected)) {
-            return object("action", "decline");
+        showDecision(request, "Codex Needs Your Input", components, "Submit", "Skip", () -> {
+            var values = new JsonObject();
+            inputs.forEach((name, input) -> {
+                try {
+                    var value = input.read().get();
+                    if (value != null) {
+                        values.add(name, value);
+                    }
+                } catch (NumberFormatException error) {
+                    input.component().requestFocusInWindow();
+                    throw new IllegalArgumentException("Enter a valid number.");
+                }
+            });
+            var result = object("action", "accept");
+            result.add("content", values);
+            return result;
+        });
+    }
+
+    private static FormInput formInput(JsonObject field) {
+        var type = string(field, "type");
+        var defaultValue = field.get("default");
+        if ("array".equals(type)) {
+            var options = formOptions(object(field, "items"), "anyOf");
+            var defaults = array(field, "default");
+            var panel = new JPanel();
+            panel.setOpaque(false);
+            panel.setLayout(new BoxLayout(panel, BoxLayout.Y_AXIS));
+            var choices = new LinkedHashMap<String, JBCheckBox>();
+            for (var option : options) {
+                var check = new JBCheckBox(option.label(), defaults.contains(new JsonPrimitive(option.value())));
+                check.putClientProperty("html.disable", true);
+                check.setOpaque(false);
+                choices.put(option.value(), check);
+                panel.add(check);
+            }
+            return new FormInput(panel, () -> {
+                var selected = new JsonArray();
+                choices.forEach((value, check) -> {
+                    if (check.isSelected()) {
+                        selected.add(value);
+                    }
+                });
+                return selected;
+            });
         }
-        readFields.forEach(Runnable::run);
-        var result = object("action", "accept");
-        result.add("content", values);
-        return result;
+        var options = formOptions(field, "oneOf");
+        if (!options.isEmpty()) {
+            var choices = new JComboBox<>(options.toArray(FormOption[]::new));
+            var renderer = new DefaultListCellRenderer();
+            renderer.putClientProperty("html.disable", true);
+            choices.setRenderer(renderer);
+            choices.setSelectedItem(options.stream()
+                    .filter(option -> new JsonPrimitive(option.value()).equals(defaultValue)).findFirst().orElse(null));
+            return new FormInput(choices, () -> choices.getSelectedItem() instanceof FormOption option
+                    ? new JsonPrimitive(option.value()) : null);
+        }
+        if ("boolean".equals(type)) {
+            var check = new JBCheckBox("", new JsonPrimitive(true).equals(defaultValue));
+            check.setOpaque(false);
+            return new FormInput(check, () -> new JsonPrimitive(check.isSelected()));
+        }
+        var codexMetadata = object(object(field, "_meta"), "codex");
+        if (codexMetadata != null && new JsonPrimitive(true).equals(codexMetadata.get("isSecret"))) {
+            var input = new JBPasswordField();
+            input.setColumns(30);
+            return new FormInput(input, () -> {
+                var password = input.getPassword();
+                try {
+                    return new JsonPrimitive(new String(password));
+                } finally {
+                    Arrays.fill(password, '\0');
+                }
+            });
+        }
+        var input = new JBTextField(defaultValue instanceof JsonPrimitive value ? value.getAsString() : "", 30);
+        return new FormInput(input, () -> {
+            var text = input.getText();
+            return switch (type) {
+                case "integer" -> text.isBlank() ? null : new JsonPrimitive(Long.parseLong(text.strip()));
+                case "number" -> text.isBlank() ? null : new JsonPrimitive(new BigDecimal(text.strip()));
+                default -> new JsonPrimitive(text);
+            };
+        });
+    }
+
+    private static List<FormOption> formOptions(JsonObject field, String key) {
+        var options = new ArrayList<FormOption>();
+        for (var entry : array(field, key)) {
+            if (entry instanceof JsonObject option && option.get("const") instanceof JsonPrimitive value && value.isString()) {
+                var label = string(option, "title");
+                options.add(new FormOption(value.getAsString(), label.isBlank() ? value.getAsString() : label));
+            }
+        }
+        if (options.isEmpty()) {
+            for (var entry : array(field, "enum")) {
+                if (entry instanceof JsonPrimitive value && value.isString()) {
+                    options.add(new FormOption(value.getAsString(), value.getAsString()));
+                }
+            }
+        }
+        return options;
+    }
+
+    private void showDecision(Request request, String title, JComponent content,
+                              String submitText, String declineText, Supplier<JsonObject> answer) {
+        addTitle(title);
+        requestScroll = approvalScroll(content);
+        inline.add(requestScroll, BorderLayout.CENTER);
+
+        var status = new JBLabel();
+        status.putClientProperty("html.disable", true);
+        status.setForeground(JBColor.namedColor("Component.errorFocusColor", new JBColor(0xa32a37, 0xf07681)));
+        status.setVisible(false);
+        var controls = requestButtons();
+        var submit = primaryButton(submitText);
+        submit.addActionListener(event -> {
+            if (active != request || request.response().isDone()) {
+                return;
+            }
+            try {
+                finish(request, answer.get());
+            } catch (IllegalArgumentException error) {
+                status.setText(error.getMessage());
+                status.setVisible(true);
+                refreshPanel();
+            }
+        });
+        controls.add(submit);
+        var decline = new JButton(declineText);
+        decline.addActionListener(event -> finish(request, object("action", "decline")));
+        controls.add(decline);
+        var cancel = new JButton("Cancel");
+        cancel.addActionListener(event -> finish(request, cancel(request.method())));
+        controls.add(cancel);
+        var footer = new JPanel(new BorderLayout(0, JBUI.scale(3)));
+        footer.setOpaque(false);
+        footer.add(status, BorderLayout.NORTH);
+        footer.add(controls, BorderLayout.CENTER);
+        inline.add(footer, BorderLayout.SOUTH);
+        inline.setVisible(true);
+        refreshPanel();
     }
 
     private static JBTextArea detailsArea(String details, int maxRows) {
@@ -484,47 +683,22 @@ final class AcpApproval {
         return text;
     }
 
-    private final class DecisionDialog extends DialogWrapper {
-        private final String details;
-        private final List<Choice> choices;
-        private final Supplier<JComponent> extra;
-        private String selected = "";
-
-        DecisionDialog(String title, String details, List<Choice> choices, Supplier<JComponent> extra) {
-            super(project);
-            this.details = details;
-            this.choices = choices;
-            this.extra = extra;
-            setTitle(title);
-            init();
+    private static final class FormPanel extends JPanel implements Scrollable {
+        FormPanel() {
+            setOpaque(false);
+            setLayout(new BoxLayout(this, BoxLayout.Y_AXIS));
         }
 
-        @Override
-        protected Action[] createActions() {
-            var actions = new ArrayList<Action>();
-            for (var choice : choices) {
-                actions.add(new DialogWrapperAction(choice.label()) {
-                    @Override
-                    protected void doAction(ActionEvent event) {
-                        selected = choice.value();
-                        close(OK_EXIT_CODE);
-                    }
-                });
-            }
-            actions.add(getCancelAction());
-            return actions.toArray(Action[]::new);
+        @Override public Dimension getPreferredScrollableViewportSize() { return getPreferredSize(); }
+        @Override public boolean getScrollableTracksViewportWidth() { return true; }
+        @Override public boolean getScrollableTracksViewportHeight() { return false; }
+
+        @Override public int getScrollableUnitIncrement(Rectangle visible, int orientation, int direction) {
+            return JBUI.scale(18);
         }
 
-        @Override
-        protected JComponent createCenterPanel() {
-            var panel = new JPanel(new BorderLayout(0, JBUI.scale(8)));
-            if (!details.isBlank()) {
-                panel.add(new JBScrollPane(detailsArea(details, 7)), BorderLayout.NORTH);
-            }
-            if (extra != null) {
-                panel.add(extra.get(), BorderLayout.CENTER);
-            }
-            return panel;
+        @Override public int getScrollableBlockIncrement(Rectangle visible, int orientation, int direction) {
+            return Math.max(JBUI.scale(18), visible.height - JBUI.scale(18));
         }
     }
 }

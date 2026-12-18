@@ -11,7 +11,6 @@ import com.intellij.openapi.project.Project;
 import com.intellij.openapi.ui.Messages;
 import com.intellij.openapi.ui.popup.JBPopupFactory;
 import com.intellij.openapi.util.Disposer;
-import com.intellij.openapi.util.SystemInfoRt;
 import com.intellij.ui.AnimatedIcon;
 import com.intellij.util.ui.JBUI;
 
@@ -50,9 +49,6 @@ final class CodexDictation implements Disposable {
             .toList();
 
     static JButton install(Project project, JTextComponent input, Disposable owner) {
-        if (!SystemInfoRt.isLinux) {
-            return null;
-        }
         var dictation = new CodexDictation(project, input);
         Disposer.register(owner, dictation);
         return dictation.button;
@@ -230,9 +226,8 @@ final class CodexDictation implements Disposable {
                 var basePath = project.getBasePath();
                 var cloud = ChatGptDictation.connect(basePath == null ? null : Path.of(basePath));
                 indicator.checkCanceled();
-                showState(State.RECORDING);
                 transcript = DictationRecording.recordAndTranscribe(language, indicator, () -> stopRecording,
-                        () -> showState(State.TRANSCRIBING), cloud);
+                        () -> showState(State.RECORDING), () -> showState(State.TRANSCRIBING), cloud);
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             } catch (InterruptedException e) {

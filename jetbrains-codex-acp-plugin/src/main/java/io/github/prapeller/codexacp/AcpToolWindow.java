@@ -6,6 +6,7 @@ import com.intellij.icons.AllIcons;
 import com.intellij.ide.ActivityTracker;
 import com.intellij.ide.HelpTooltip;
 import com.intellij.ide.IdeBundle;
+import com.intellij.ide.plugins.InstalledPluginsState;
 import com.intellij.openapi.Disposable;
 import com.intellij.openapi.actionSystem.ActionToolbarListener;
 import com.intellij.openapi.actionSystem.ActionUpdateThread;
@@ -17,6 +18,9 @@ import com.intellij.openapi.actionSystem.ex.CustomComponentAction;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.application.ModalityState;
 import com.intellij.openapi.diagnostic.Logger;
+import com.intellij.openapi.extensions.PluginId;
+import com.intellij.openapi.options.SearchableConfigurable;
+import com.intellij.openapi.options.ShowSettingsUtil;
 import com.intellij.openapi.progress.ProcessCanceledException;
 import com.intellij.openapi.progress.ProgressIndicator;
 import com.intellij.openapi.progress.Task;
@@ -65,6 +69,7 @@ public final class AcpToolWindow implements ToolWindowFactory, DumbAware {
     private static final Logger LOG = Logger.getInstance(AcpToolWindow.class);
     private static final Key<View> VIEW = Key.create("codexAcp.plugin.toolWindow");
     private static final String TITLE = "Codex ACP";
+    private static final PluginId PLUGIN_ID = PluginId.getId("io.github.prapeller.jetbrains-codex-acp-plugin");
 
     @Override
     public void init(ToolWindow window) {
@@ -80,11 +85,13 @@ public final class AcpToolWindow implements ToolWindowFactory, DumbAware {
         window.getContentManager().addContent(content);
         project.putUserData(VIEW, view);
         var actions = new ArrayList<AnAction>();
+        var pluginUpdate = view.pluginUpdateAction();
         var cliVersion = view.new VersionAction(Component.CLI);
         var acpVersion = view.new VersionAction(Component.ACP);
         if (window instanceof ToolWindowEx tabbedWindow) {
-            tabbedWindow.setTabActions(cliVersion, acpVersion);
+            tabbedWindow.setTabActions(pluginUpdate, cliVersion, acpVersion);
         } else {
+            actions.add(pluginUpdate);
             actions.add(cliVersion);
             actions.add(acpVersion);
         }
@@ -126,6 +133,14 @@ public final class AcpToolWindow implements ToolWindowFactory, DumbAware {
 
     private static final class View implements Disposable {
         private static final JBColor UPDATE_DOT = new JBColor(0x2F6FEB, 0x548FFF);
+        private static final Icon PLUGIN_UPDATE_DOT = new Icon() {
+            @Override public int getIconWidth() { return JBUI.scale(16); }
+            @Override public int getIconHeight() { return JBUI.scale(16); }
+
+            @Override public void paintIcon(java.awt.Component component, Graphics graphics, int x, int y) {
+                paintUpdateDot(graphics, x + JBUI.scale(4), y + JBUI.scale(2));
+            }
+        };
         private final Project project;
         private final ToolWindow window;
         private final AcpCli cli;
@@ -168,7 +183,7 @@ public final class AcpToolWindow implements ToolWindowFactory, DumbAware {
             statusLine.add(status, BorderLayout.CENTER);
             statusLine.add(retry, BorderLayout.EAST);
             statusLine.setVisible(false);
-            chatContext.setBorder(JBUI.Borders.emptyRight(8));
+            chatContext.setBorder(JBUI.Borders.empty(0, 14, 0, 8));
             chatContext.setFont(JBUI.Fonts.smallFont());
             chatContext.setMinimumSize(new Dimension());
             chatContext.putClientProperty("html.disable", true);
@@ -260,7 +275,7 @@ public final class AcpToolWindow implements ToolWindowFactory, DumbAware {
                 var exited = new AtomicBoolean();
                 CompletableFuture<AcpCli.Terminal> starting;
                 try {
-                    starting = cli.open(owner, launch, directory, id, chat.projectId(), chat.isReadOnlyMode(), () -> {
+                    starting = cli.open(owner, launch, directory, id, chat.projectId(), chat.cliConfig(), chat.isReadOnlyMode(), () -> {
                         exited.set(true);
                         terminalExited(owner);
                     });
@@ -278,7 +293,7 @@ public final class AcpToolWindow implements ToolWindowFactory, DumbAware {
                         return;
                     }
                     var emptyChat = id.isBlank() ? chat : null;
-                    cliSession = new CliSession(owner, terminal, session, location, emptyChat, draft);
+                    cliSession = new CliSession(owner, terminal, session, location, chat.provider(), emptyChat, draft);
                     body.remove(chat.component());
                     if (emptyChat == null) {
                         Disposer.dispose(chat);
@@ -321,7 +336,7 @@ public final class AcpToolWindow implements ToolWindowFactory, DumbAware {
             Disposer.dispose(terminal.owner());
             var emptyChat = terminal.emptyChat();
             if (emptyChat == null) {
-                showChat(terminal.session(), null, terminal.location(), terminal.draft(), id);
+                showChat(terminal.session(), null, terminal.location(), terminal.draft(), id, terminal.provider());
                 focusRestoredChat();
             } else if (id.isBlank()) {
                 restoreEmptyChat(emptyChat, terminal.draft(), null);
@@ -335,7 +350,7 @@ public final class AcpToolWindow implements ToolWindowFactory, DumbAware {
                     setBusy(false);
                     if (failure == null && saved) {
                         Disposer.dispose(emptyChat);
-                        showChat(null, null, terminal.location(), terminal.draft(), id);
+                        showChat(null, emptyChat.projectId(), terminal.location(), terminal.draft(), id, terminal.provider());
                         focusRestoredChat();
                     } else {
                         restoreEmptyChat(emptyChat, terminal.draft(), failure);
@@ -515,8 +530,35 @@ public final class AcpToolWindow implements ToolWindowFactory, DumbAware {
             return true;
         }
 
+        private void switchProvider(AcpChat.Provider provider) {
+            var chat = chatPanel;
+            if (!ready() || chat == null || chatLocation == null) {
+                return;
+            }
+            if (chat.hasConversation()) {
+                if (Messages.showYesNoDialog(project,
+                        "Create a branch with this chat’s history and continue in " + provider + "?",
+                        "Switch Provider", "Fork Chat", "Cancel", Messages.getQuestionIcon()) == Messages.YES) {
+                    openChat(openedSession, chat.sessionId(), null, chatLocation, provider);
+                }
+                return;
+            }
+            var draft = chat.draft();
+            body.remove(chat.component());
+            Disposer.dispose(chat);
+            chatPanel = null;
+            provider.remember();
+            showChat(null, chat.projectId(), chatLocation, draft, "", provider);
+            chatPanel.focusPrompt();
+        }
+
         private void openChat(CodexHistory.Session saved, String forkSourceId, CodexHistory.ProjectGroup group,
                               ChatLocation location) {
+            openChat(saved, forkSourceId, group, location, null);
+        }
+
+        private void openChat(CodexHistory.Session saved, String forkSourceId, CodexHistory.ProjectGroup group,
+                              ChatLocation location, AcpChat.Provider forkProvider) {
             if (!CodexChatFolders.available(location.directory())) {
                 setStatus("The chat working folder is unavailable. Choose a folder in Codex History.");
                 return;
@@ -528,6 +570,10 @@ public final class AcpToolWindow implements ToolWindowFactory, DumbAware {
 
             var draft = forkSourceId.equals(activeThreadId()) && chatPanel != null
                     ? chatPanel.draft() : AcpMessage.EMPTY;
+            var switchingChat = forkProvider == null ? null : chatPanel;
+            if (switchingChat != null) {
+                switchingChat.setBusy(true, "");
+            }
             setBusy(true);
             setStatus("Forking Codex chat…");
             new Task.Backgroundable(project, "Fork Codex Chat", false) {
@@ -536,7 +582,8 @@ public final class AcpToolWindow implements ToolWindowFactory, DumbAware {
                 @Override
                 public void run(ProgressIndicator indicator) {
                     try {
-                        branch = CodexHistory.fork(location.directory(), forkSourceId);
+                        branch = CodexHistory.fork(location.directory(), forkSourceId,
+                                forkProvider == null ? null : forkProvider.id());
                     } catch (IOException failure) {
                         throw new UncheckedIOException(failure);
                     }
@@ -550,6 +597,9 @@ public final class AcpToolWindow implements ToolWindowFactory, DumbAware {
                     var directory = CodexChatFolders.absolutePath(branch.cwd());
                     var branchLocation = CodexChatFolders.available(directory)
                             ? new ChatLocation(location.projectName(), directory) : location;
+                    if (forkProvider != null) {
+                        forkProvider.remember();
+                    }
                     showChat(branch, null, branchLocation, draft);
                     finishWithStatus("");
                 }
@@ -563,13 +613,20 @@ public final class AcpToolWindow implements ToolWindowFactory, DumbAware {
                         finishWithStatus(detail == null ? "Could not fork the Codex chat." : detail);
                     }
                 }
+
+                @Override
+                public void onFinished() {
+                    if (switchingChat != null && !disposed && !project.isDisposed()) {
+                        switchingChat.setBusy(false, "");
+                    }
+                }
             }.queue();
         }
 
         private record ChatLocation(String projectName, Path directory) {}
 
         private record CliSession(Disposable owner, AcpCli.Terminal terminal, CodexHistory.Session session,
-                                  ChatLocation location, AcpChat emptyChat, AcpMessage draft) {}
+                                  ChatLocation location, AcpChat.Provider provider, AcpChat emptyChat, AcpMessage draft) {}
 
         private void showHistory() {
             if (historyDialog != null && !historyDialog.isDisposed()) {
@@ -723,6 +780,44 @@ public final class AcpToolWindow implements ToolWindowFactory, DumbAware {
                     newestVersions.get(component), installedVersions.version(component));
         }
 
+        private DumbAwareAction pluginUpdateAction() {
+            return new DumbAwareAction("Update Codex ACP Plugin", "Open the Codex ACP update in Plugins", PLUGIN_UPDATE_DOT) {
+                @Override public ActionUpdateThread getActionUpdateThread() {
+                    return ActionUpdateThread.EDT;
+                }
+
+                @Override public void update(AnActionEvent event) {
+                    var state = InstalledPluginsState.getInstanceIfLoaded();
+                    event.getPresentation().setEnabledAndVisible(!disposed && !project.isDisposed()
+                            && state != null && state.hasNewerVersion(PLUGIN_ID));
+                }
+
+                @Override public void actionPerformed(AnActionEvent event) {
+                    ShowSettingsUtil.getInstance().showSettingsDialog(project,
+                            configurable -> configurable instanceof SearchableConfigurable searchable
+                                    && "preferences.pluginManager".equals(searchable.getId()),
+                            configurable -> {
+                                var search = ((SearchableConfigurable) configurable).enableSearch(TITLE);
+                                if (search != null) {
+                                    search.run();
+                                }
+                            });
+                }
+            };
+        }
+
+        private static void paintUpdateDot(Graphics graphics, int x, int y) {
+            var dot = (Graphics2D) graphics.create();
+            try {
+                dot.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                dot.setColor(UPDATE_DOT);
+                int size = JBUI.scale(5);
+                dot.fillOval(x, y, size, size);
+            } finally {
+                dot.dispose();
+            }
+        }
+
         private final class VersionAction extends DumbAwareAction implements CustomComponentAction {
             private final Component component;
 
@@ -761,15 +856,7 @@ public final class AcpToolWindow implements ToolWindowFactory, DumbAware {
                     protected void paintComponent(Graphics graphics) {
                         super.paintComponent(graphics);
                         if (updateAvailable(component)) {
-                            var dot = (Graphics2D) graphics.create();
-                            try {
-                                dot.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-                                dot.setColor(UPDATE_DOT);
-                                int size = JBUI.scale(5);
-                                dot.fillOval(getWidth() - JBUI.scale(5) - size, JBUI.scale(3), size, size);
-                            } finally {
-                                dot.dispose();
-                            }
+                            paintUpdateDot(graphics, getWidth() - JBUI.scale(5) - JBUI.scale(5), JBUI.scale(3));
                         }
                     }
                 };
@@ -867,14 +954,15 @@ public final class AcpToolWindow implements ToolWindowFactory, DumbAware {
 
         private void showChat(CodexHistory.Session session, CodexHistory.ProjectGroup group,
                               ChatLocation location, AcpMessage draft) {
-            showChat(session, group, location, draft, session == null ? "" : session.id());
+            var provider = session == null ? AcpChat.Provider.preferred() : AcpChat.Provider.fromId(session.modelProvider());
+            showChat(session, group == null ? null : group.id(), location, draft, session == null ? "" : session.id(), provider);
             if (session != null || group != null) {
                 window.activate(null);
             }
         }
 
-        private void showChat(CodexHistory.Session session, CodexHistory.ProjectGroup group,
-                              ChatLocation location, AcpMessage draft, String savedId) {
+        private void showChat(CodexHistory.Session session, String projectId,
+                              ChatLocation location, AcpMessage draft, String savedId, AcpChat.Provider provider) {
             if (chatPanel != null) {
                 body.remove(chatPanel.component());
                 var previousId = chatPanel.sessionId();
@@ -889,8 +977,8 @@ public final class AcpToolWindow implements ToolWindowFactory, DumbAware {
             chatPanel = chats.remove(savedId);
             boolean start = chatPanel == null;
             if (start) {
-                chatPanel = new AcpChat(project, location.directory(), savedId, group == null ? null : group.id(),
-                        ignored -> updateChatContext(), cli == null ? null : () -> openCli(true));
+                chatPanel = new AcpChat(project, location.directory(), savedId, projectId, provider,
+                        this::switchProvider, ignored -> updateChatContext(), cli == null ? null : () -> openCli(true));
                 Disposer.register(this, chatPanel);
             }
             chatPanel.setSourceDirectory(location.directory());

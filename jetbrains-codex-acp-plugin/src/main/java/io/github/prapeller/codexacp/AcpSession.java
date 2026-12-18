@@ -57,6 +57,7 @@ final class AcpSession implements AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicInteger nextId = new AtomicInteger();
     private final Map<Integer, CompletableFuture<JsonObject>> pending = new ConcurrentHashMap<>();
+    private final Map<JsonElement, CompletableFuture<JsonObject>> incoming = new ConcurrentHashMap<>();
 
     AcpSession(ManagedAgentRuntime.Launch launch, Path directory, Map<String, String> sessionEnvironment,
                      Client client) throws IOException {
@@ -75,7 +76,7 @@ final class AcpSession implements AutoCloseable {
     }
 
     CompletableFuture<JsonObject> initialize() {
-        var clientInfo = object("name", "jetbrains-codex-acp-plugin", "title", "JetBrains Codex ACP Plugin", "version", "0.0.1");
+        var clientInfo = object("name", "jetbrains-codex-acp-plugin", "title", "JetBrains Codex ACP Plugin", "version", "0.0.2");
         var capabilities = new JsonObject();
         var sessionCapabilities = new JsonObject();
         sessionCapabilities.add("cursors", new JsonObject());
@@ -177,14 +178,26 @@ final class AcpSession implements AutoCloseable {
                     client.update(params);
                 } else if ("auth/status_update".equals(method)) {
                     client.authStatus(params);
+                } else if ("$/cancel_request".equals(method) && params.get("requestId") instanceof JsonPrimitive requestId) {
+                    var request = incoming.get(requestId);
+                    if (request != null) {
+                        request.cancel(false);
+                    }
                 }
             } else {
                 var response = client.request(method, params);
                 if (response == null) {
                     respond(id, null, -32601, "Unsupported client method: " + method);
                 } else {
+                    incoming.put(id, response);
                     response.whenComplete((result, failure) -> {
-                        if (failure == null) {
+                        incoming.remove(id, response);
+                        if (closed.get()) {
+                            return;
+                        }
+                        if (response.isCancelled()) {
+                            respond(id, null, -32800, "Request cancelled.");
+                        } else if (failure == null) {
                             respond(id, result, 0, "");
                         } else {
                             respond(id, null, -32603, "Could not answer the Codex request.");
@@ -251,6 +264,7 @@ final class AcpSession implements AutoCloseable {
             process.destroyForcibly();
             pending.forEach((id, request) -> request.completeExceptionally(failure));
             pending.clear();
+            incoming.clear();
             client.disconnected(failure);
         }
     }

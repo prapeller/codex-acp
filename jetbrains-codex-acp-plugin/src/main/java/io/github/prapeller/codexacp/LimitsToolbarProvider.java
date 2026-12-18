@@ -27,7 +27,7 @@ import java.util.regex.Pattern;
 import static io.github.prapeller.codexacp.AcpSession.string;
 
 final class LimitsToolbarProvider {
-    static final String ACTION_TEXT = "Show Codex Account Limits";
+    static final String ACTION_TEXT = "Status";
     private static final Pattern LIMIT_ROW = Pattern.compile(
             "^\\*\\*([^\\r\\n]*\\b(?:5h|Weekly) limit):\\*\\* (-?\\d{1,3})% left[^\\r\\n]*",
             Pattern.MULTILINE | Pattern.CASE_INSENSITIVE);
@@ -56,12 +56,12 @@ final class LimitsToolbarProvider {
 
             var status = new StatusPanel(chat);
             var opened = JBPopupFactory.getInstance().createComponentPopupBuilder(status, null)
-                    .setTitle("Codex Status")
+                    .setTitle("Status")
                     .setCancelOnClickOutside(true)
                     .createPopup();
             popup = opened;
             status.popup = opened;
-            status.showMessage("Loading Codex status…");
+            status.showMessage(chat.provider() == AcpChat.Provider.OLLAMA ? "Loading Ollama status…" : "Loading OpenAI status…");
             if (anchor == null) {
                 opened.showCenteredInCurrentWindow(project);
             } else {
@@ -84,6 +84,7 @@ final class LimitsToolbarProvider {
                     JBScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED, JBScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
             private final JButton signIn = new JButton("Sign In…");
             private final JButton signOut = new JButton("Sign Out");
+            private final JPanel actions = new JPanel(new FlowLayout(FlowLayout.TRAILING, JBUI.scale(5), 0));
             private JBPopup popup;
 
             StatusPanel(AcpChat chat) {
@@ -94,10 +95,13 @@ final class LimitsToolbarProvider {
                 overview.setOpaque(false);
                 scroll.setBorder(JBUI.Borders.empty());
                 add(scroll, BorderLayout.CENTER);
-                var actions = new JPanel(new FlowLayout(FlowLayout.TRAILING, JBUI.scale(5), 0));
                 actions.add(signIn);
                 actions.add(signOut);
-                add(actions, BorderLayout.SOUTH);
+                if (chat.provider() == AcpChat.Provider.CODEX) {
+                    add(actions, BorderLayout.SOUTH);
+                } else {
+                    actions.setVisible(false);
+                }
 
                 signIn.addActionListener(event -> chat.showAuthMethods(signIn, this::awaitAuth));
                 signOut.addActionListener(event -> {
@@ -110,9 +114,9 @@ final class LimitsToolbarProvider {
 
             void showMessage(String message) {
                 overview.removeAll();
-                var limits = LIMIT_ROW.matcher(message);
+                var limits = chat.provider() == AcpChat.Provider.CODEX ? LIMIT_ROW.matcher(message) : null;
                 int start = 0;
-                while (limits.find()) {
+                while (limits != null && limits.find()) {
                     addStatusText(message.substring(start, limits.end()));
                     var remaining = new JProgressBar(0, 100);
                     remaining.setValue(Math.clamp(Integer.parseInt(limits.group(2)), 0, 100));
@@ -154,8 +158,16 @@ final class LimitsToolbarProvider {
                         return;
                     }
                     if (failure != null) {
-                        showMessage("Could not load Codex status.\n\n" + errorMessage(failure));
-                        signIn.setEnabled(chat.canSignIn());
+                        if (chat.provider() == AcpChat.Provider.OLLAMA) {
+                            showMessage("Could not load Ollama status.\n\n" + errorMessage(failure));
+                        } else {
+                            showMessage("Could not load OpenAI status.\n\n" + errorMessage(failure));
+                            signIn.setEnabled(chat.canSignIn());
+                        }
+                        return;
+                    }
+                    if (chat.provider() == AcpChat.Provider.OLLAMA) {
+                        showMessage(formatOllama(result, authError));
                         return;
                     }
                     var signedIn = result.has("signedIn") && result.get("signedIn").getAsBoolean();
@@ -174,6 +186,21 @@ final class LimitsToolbarProvider {
                     }
                 }));
             }
+        }
+
+        private static String formatOllama(JsonObject result, String authError) {
+            var lines = new StringBuilder();
+            if (!authError.isBlank()) {
+                lines.append(authError).append("\n\n");
+            }
+            var local = string(result, "localContext");
+            if (!local.isBlank()) {
+                var settings = local.indexOf("**Directory:** ");
+                if (settings > 0) {
+                    lines.append(local, 0, settings).append('\n');
+                }
+            }
+            return lines.append(string(result, "message")).toString();
         }
 
         private static String format(JsonObject result, String authError) {

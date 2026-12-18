@@ -1,12 +1,32 @@
 <idea-plugin>
   <id>io.github.prapeller.jetbrains-codex-acp-plugin</id>
   <name>Codex ACP</name>
-  <version>0.0.1</version>
+  <version>0.0.2</version>
   <vendor url="https://github.com/prapeller/codex-acp">prapeller</vendor>
   <description><![CDATA[
-    <p>Run Codex in its own tool window with project history, chat branches and rollback, full-file approval diffs, and file navigation.</p>
-    <p>Open <b>View | Tool Windows | Codex ACP</b>. The plugin prepares the ACP adapter on first use.</p>
+    <p>Use Codex through the Agent Client Protocol (ACP) in a dedicated JetBrains tool window. Chat with OpenAI or use models served by Ollama, including Llama when installed on your Ollama server.</p>
+    <ul>
+      <li><b>Chat and attachments.</b> Start or resume a chat, stop a response, and follow streaming Markdown, plans, and tool activity. Attach or paste files and images, click image attachments to preview them, open file links at the referenced line, and use slash command suggestions. Image input depends on the selected model.</li>
+      <li><b>Permissions, diffs, and rollback.</b> Use Read-only to require approval for file edits and network access. Review full-file before and after diffs in the IDE before approving edits. Review command permission requests in chat, reopen diffs from Changed Files, roll back supported file edits, or rewind a turn and edit the original prompt.</li>
+      <li><b>Provider and session controls.</b> Choose OpenAI or Ollama and select a model. Switch providers for a fresh draft or fork an existing conversation to carry its history to the other provider. Set Reasoning, Mode, Collaboration (Default or Plan), and Speed (Normal, Fast, or Ultrafast) as available for the session.</li>
+      <li><b>Status and account.</b> Inspect the working directory, session, context, and token usage when available. For OpenAI, view account and workspace details, see usage limits, and sign in or out. For Ollama, view the server address and version, model input capabilities, and reported context length.</li>
+      <li><b>Saved history, branches, and projects.</b> Search chats by title or directory, show archived chats, see each chat's provider, and follow the branch tree. Resume, fork, rename, archive, restore, or delete chats. Create, rename, or delete Codex projects, choose their source folders, start chats in those folders, and move chats into or out of projects, including by drag and drop. Change a chat's working folder from history.</li>
+      <li><b>Codex CLI in the same window.</b> Use Open in Codex CLI or <code>/cli</code> with the JetBrains Terminal plugin enabled. Continue the conversation in the embedded terminal and use Return to Chat to reopen it. The CLI handoff carries the selected Ollama model and the Read-only sandbox when those settings apply.</li>
+      <li><b>Voice dictation on Windows, macOS, and Linux.</b> Dictate into the prompt, choose a language or auto-detect it, and edit the transcript before sending. The plugin records from the system microphone and sends audio to ChatGPT for transcription.</li>
+      <li><b>Managed runtime and updates.</b> The plugin sets up Node.js, the ACP adapter, and Codex CLI on first use. The CLI and ACP version buttons show installed versions and let you select and install newer releases for managed components. When the IDE finds a compatible plugin update, click the blue dot beside Codex ACP to open Plugins settings.</li>
+    </ul>
+    <p>Open <b>View | Tool Windows | Codex ACP</b> to get started. Ollama requires a running server with a model installed. See the <a href="https://github.com/prapeller/codex-acp">project README</a> for setup details.</p>
   ]]></description>
+  <change-notes><![CDATA[
+    <ul>
+      <li>Added Ollama model discovery and support for edit approvals with full-file diffs. The provider selector keeps separate model preferences for OpenAI and Ollama and can fork an existing chat to switch providers.</li>
+      <li>Added provider labels in Codex History and provider-specific details in Status, including Ollama server, model, context, and usage information.</li>
+      <li>Passed the selected Ollama provider and model to the embedded CLI and kept the provider when returning to chat.</li>
+      <li>Displayed failed turns as interrupted and replayed their error messages when reopening saved conversations.</li>
+      <li>Fixed Markdown styling isolation and file refresh when revealing files in the IDE Project view.</li>
+      <li>Enabled voice dictation on Windows, macOS, and Linux using Java Sound. Matched command styling in approvals and expanded cards, and added compact labels to image attachments.</li>
+    </ul>
+  ]]></change-notes>
   <idea-version since-build="253.30387.1" until-build="253.30387.*"/>
   <depends>com.intellij.modules.platform</depends>
   <depends optional="true" config-file="codex-acp-terminal.xml">org.jetbrains.plugins.terminal</depends>

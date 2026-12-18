@@ -89,6 +89,7 @@ final class AcpChat implements Disposable, AcpSession.Client {
     private static final Logger LOG = Logger.getInstance(AcpChat.class);
     private static final String PREFERRED_MODEL = "codexAcp.plugin.model";
     private static final String PREFERRED_MODE = "codexAcp.plugin.mode";
+    private static final String PREFERRED_PROVIDER = "codexAcp.plugin.provider";
     private static final String FAST_MODE = "fast-mode";
     private static final String ULTRAFAST_MODE = "ultrafast-mode";
     private static final String NORMAL_SPEED = "normal";
@@ -99,6 +100,9 @@ final class AcpChat implements Disposable, AcpSession.Client {
     private final Path directory;
     private Path sourceDirectory;
     private final String projectId;
+    private final Provider provider;
+    private final boolean openedSavedChat;
+    private final Consumer<Provider> providerChanged;
     private final Consumer<String> titleChanged;
     private final AcpApproval approvals;
     private final AcpTranscript transcript;
@@ -111,6 +115,7 @@ final class AcpChat implements Disposable, AcpSession.Client {
     private final Map<String, Selection> selections = new HashMap<>();
     private final ActionToolbar sendToolbar;
     private final JButton attach = iconButton(AllIcons.General.Add, "Attach files");
+    private final JButton providerSelector;
     private JsonArray authMethods = new JsonArray();
     private volatile AcpSession connection;
     private volatile String sessionId;
@@ -122,6 +127,7 @@ final class AcpChat implements Disposable, AcpSession.Client {
     private boolean opened;
     private boolean accountPromptShown;
     private boolean signInRequired;
+    private String lastSessionFailureId = "";
     private String title = "";
 
     private record Choice(String value, String label) {
@@ -140,6 +146,26 @@ final class AcpChat implements Disposable, AcpSession.Client {
         }
     }
 
+    enum Provider {
+        CODEX("openai", "OpenAI"),
+        OLLAMA("ollama", "Ollama");
+
+        private final String id;
+        private final String label;
+
+        Provider(String id, String label) {
+            this.id = id;
+            this.label = label;
+        }
+
+        static Provider fromId(String id) { return OLLAMA.id.equals(id) ? OLLAMA : CODEX; }
+        static Provider preferred() { return fromId(PropertiesComponent.getInstance().getValue(PREFERRED_PROVIDER)); }
+        String id() { return id; }
+        void remember() { PropertiesComponent.getInstance().setValue(PREFERRED_PROVIDER, id); }
+        String modelPreference() { return this == CODEX ? PREFERRED_MODEL : PREFERRED_MODEL + "." + id; }
+        @Override public String toString() { return label; }
+    }
+
     private enum Setting {
         MODEL("model", "Model"),
         REASONING("reasoning_effort", "Reasoning"),
@@ -156,19 +182,22 @@ final class AcpChat implements Disposable, AcpSession.Client {
         }
     }
 
-    AcpChat(Project project, Path directory, String savedId, String projectId, Consumer<String> titleChanged,
-                  Runnable openCli) {
+    AcpChat(Project project, Path directory, String savedId, String projectId, Provider provider,
+            Consumer<Provider> providerChanged, Consumer<String> titleChanged, Runnable openCli) {
         this.project = project;
         this.directory = directory;
         sourceDirectory = directory;
         this.sessionId = savedId;
+        this.openedSavedChat = !savedId.isBlank();
         this.projectId = projectId;
+        this.provider = provider;
+        this.providerChanged = providerChanged;
         this.titleChanged = titleChanged;
         this.openCli = openCli;
         prompt = new PromptField(project, directory);
         slashCommands = new AcpSlashCommands(prompt);
         transcript = new AcpTranscript(project, directory, () -> sourceDirectory, this::rewind, this::restoreChanges);
-        approvals = new AcpApproval(project, () -> sourceDirectory, transcript::reviewDiff);
+        approvals = new AcpApproval(project, root, () -> sourceDirectory, transcript::reviewDiff);
         root.setBorder(JBUI.Borders.empty(5));
         root.setBackground(AcpTranscript.CHAT_BACKGROUND);
         prompt.setBorder(JBUI.Borders.empty(4, 5));
@@ -179,10 +208,7 @@ final class AcpChat implements Disposable, AcpSession.Client {
 
         var actions = new JPanel(new FlowLayout(FlowLayout.TRAILING, JBUI.scale(3), 0));
         actions.setOpaque(false);
-        var dictation = CodexDictation.install(project, prompt, this);
-        if (dictation != null) {
-            actions.add(dictation);
-        }
+        actions.add(CodexDictation.install(project, prompt, this));
         sendToolbar = ActionManager.getInstance().createActionToolbar("CodexAcpPlugin.Send",
                 new DefaultActionGroup(new SendAction()), true);
         sendToolbar.setTargetComponent(prompt);
@@ -195,36 +221,12 @@ final class AcpChat implements Disposable, AcpSession.Client {
         var options = new JPanel(new WrapLayout(FlowLayout.LEADING, JBUI.scale(2), JBUI.scale(2)));
         options.setOpaque(false);
         options.add(attach);
-        var selectorBackground = new JBColor(0xf1f4f8, 0x353942);
-        var selectorOutline = new JBColor(0xc0cad8, 0x555c69);
+        providerSelector = selectorButton(provider.label, "Provider");
+        providerSelector.setToolTipText("Provider · " + provider.label);
+        providerSelector.addActionListener(event -> showProviders());
+        options.add(providerSelector);
         for (var setting : Setting.values()) {
-            var selector = new JButton(setting.label, AllIcons.General.ArrowDownSmall) {
-                @Override public Dimension getPreferredSize() {
-                    var insets = getInsets();
-                    var metrics = getFontMetrics(getFont());
-                    var arrow = getIcon();
-                    int width = insets.left + metrics.stringWidth(getText()) + getIconTextGap()
-                            + arrow.getIconWidth() + insets.right;
-                    int contentHeight = Math.max(metrics.getHeight(), arrow.getIconHeight());
-                    int height = Math.max(JBUI.scale(19), insets.top + contentHeight + insets.bottom);
-                    return new Dimension(width, height);
-                }
-
-                @Override public Dimension getMinimumSize() {
-                    return getPreferredSize();
-                }
-            };
-            selector.setHorizontalTextPosition(SwingConstants.LEADING);
-            selector.setIconTextGap(JBUI.scale(2));
-            selector.setMargin(JBUI.emptyInsets());
-            selector.setBorder(BorderFactory.createCompoundBorder(
-                    BorderFactory.createLineBorder(selectorOutline, JBUI.scale(1)), JBUI.Borders.empty(0, 3, 0, 1)));
-            selector.setBackground(selectorBackground);
-            selector.setContentAreaFilled(false);
-            selector.setOpaque(true);
-            selector.setFont(JBUI.Fonts.smallFont());
-            selector.putClientProperty("html.disable", true);
-            selector.getAccessibleContext().setAccessibleName(setting.label);
+            var selector = selectorButton(setting.label, setting.label);
             selector.addActionListener(event -> showChoices(setting));
             selectors.put(setting, selector);
             options.add(selector);
@@ -371,6 +373,37 @@ final class AcpChat implements Disposable, AcpSession.Client {
         return button;
     }
 
+    private static JButton selectorButton(String text, String label) {
+        var button = new JButton(text, AllIcons.General.ArrowDownSmall) {
+            @Override public Dimension getPreferredSize() {
+                var insets = getInsets();
+                var metrics = getFontMetrics(getFont());
+                var arrow = getIcon();
+                int width = insets.left + metrics.stringWidth(getText()) + getIconTextGap()
+                        + arrow.getIconWidth() + insets.right;
+                int contentHeight = Math.max(metrics.getHeight(), arrow.getIconHeight());
+                int height = Math.max(JBUI.scale(19), insets.top + contentHeight + insets.bottom);
+                return new Dimension(width, height);
+            }
+
+            @Override public Dimension getMinimumSize() {
+                return getPreferredSize();
+            }
+        };
+        button.setHorizontalTextPosition(SwingConstants.LEADING);
+        button.setIconTextGap(JBUI.scale(2));
+        button.setMargin(JBUI.emptyInsets());
+        button.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(new JBColor(0xc0cad8, 0x555c69), JBUI.scale(1)), JBUI.Borders.empty(0, 3, 0, 1)));
+        button.setBackground(new JBColor(0xf1f4f8, 0x353942));
+        button.setContentAreaFilled(false);
+        button.setOpaque(true);
+        button.setFont(JBUI.Fonts.smallFont());
+        button.putClientProperty("html.disable", true);
+        button.getAccessibleContext().setAccessibleName(label);
+        return button;
+    }
+
     private final class PromptField extends AcpMessagePane implements UiDataProvider {
         private int manualHeight;
         private final PasteProvider pasteProvider = new PasteProvider() {
@@ -472,6 +505,8 @@ final class AcpChat implements Disposable, AcpSession.Client {
     JComponent component() { return root; }
     String sessionId() { return sessionId; }
     String projectId() { return projectId; }
+    Provider provider() { return provider; }
+    boolean hasConversation() { return promptTurn != null || openedSavedChat; }
     String title() { return title; }
     AcpMessage draft() { return prompt.message(); }
     void setDraft(AcpMessage draft) { prompt.setMessage(draft); }
@@ -480,6 +515,18 @@ final class AcpChat implements Disposable, AcpSession.Client {
     boolean isIdle() { return opened && !busy; }
     boolean canOpenCli() { return openCli != null && isIdle() && !signInRequired && !sessionId.isBlank(); }
     boolean isReadOnlyMode() { return "read-only".equals(selectedMode()); }
+
+    List<String> cliConfig() {
+        if (provider != Provider.OLLAMA) {
+            return List.of();
+        }
+        var config = new ArrayList<>(List.of("-c", "model_provider=\"ollama\"", "-c", "model_reasoning_effort=\"none\""));
+        var model = selections.get(Setting.MODEL.id);
+        if (model != null && !model.current().isBlank()) {
+            config.addAll(List.of("-c", "model=" + new JsonPrimitive(model.current())));
+        }
+        return config;
+    }
 
     CompletableFuture<String> prepareCliHandoff() {
         prompt.setEditable(false);
@@ -530,7 +577,11 @@ final class AcpChat implements Disposable, AcpSession.Client {
             environment.put("CODEX_ACP_PROJECT_CWD", directory.toString());
         }
         var settings = PropertiesComponent.getInstance();
-        environment.put("CODEX_ACP_PREFERRED_MODEL", settings.getValue(PREFERRED_MODEL, ""));
+        if (provider == Provider.OLLAMA) {
+            environment.put("MODEL_PROVIDER", provider.id);
+            environment.put("CODEX_ACP_JETBRAINS_OLLAMA", "1");
+        }
+        environment.put("CODEX_ACP_PREFERRED_MODEL", settings.getValue(provider.modelPreference(), ""));
         environment.put("CODEX_ACP_PREFERRED_MODE", sessionId.isBlank() ? settings.getValue(PREFERRED_MODE, "") : "");
         CompletableFuture.supplyAsync(() -> {
             try {
@@ -666,13 +717,15 @@ final class AcpChat implements Disposable, AcpSession.Client {
                     onEdt(() -> {
                         prompting = false;
                         var reason = string(result, "stopReason");
+                        var sessionFailure = sessionFailure(result);
                         var rewindCursor = string(object(result, "_meta"), "codexAcpRewindCursorId");
                         var heading = turn.cancelled || "cancelled".equals(reason) ? "Stopped"
-                                : failure == null ? "Done" : "Interrupted";
+                                : failure == null && sessionFailure == null ? "Done" : "Interrupted";
                         transcript.finishTurn(heading, rewindCursor);
                         if (failure != null) {
                             report(failure);
                         } else {
+                            showSessionFailure(sessionFailure);
                             var notice = switch (reason) {
                                 case "end_turn" -> "";
                                 case "cancelled" -> "Response stopped.";
@@ -690,7 +743,7 @@ final class AcpChat implements Disposable, AcpSession.Client {
             return;
         }
         turn.cancelled = true;
-        approvals.cancelPermissions();
+        approvals.cancelRequests();
         setBusy(true, "Stopping Codex…");
         var active = connection;
         var id = sessionId;
@@ -917,6 +970,17 @@ final class AcpChat implements Disposable, AcpSession.Client {
         }).createPopup().showUnderneathOf(selectors.get(setting));
     }
 
+    private void showProviders() {
+        JBPopupFactory.getInstance().createPopupChooserBuilder(List.of(Provider.values()))
+                .setTitle("Provider")
+                .setSelectedValue(provider, true)
+                .setItemChosenCallback(choice -> {
+                    if (!busy && (choice != provider || !opened && !openedSavedChat)) {
+                        providerChanged.accept(choice);
+                    }
+                }).createPopup().showUnderneathOf(providerSelector);
+    }
+
     private Selection selectionFor(Setting setting) {
         if (setting != Setting.SPEED) {
             return selections.get(setting.id);
@@ -986,7 +1050,7 @@ final class AcpChat implements Disposable, AcpSession.Client {
                 }));
     }
 
-    private static void rememberModel(JsonObject result) {
+    private void rememberModel(JsonObject result) {
         var model = "";
         var reasoning = "";
         for (var value : array(result, "configOptions")) {
@@ -999,7 +1063,7 @@ final class AcpChat implements Disposable, AcpSession.Client {
             }
         }
         if (!model.isBlank()) {
-            PropertiesComponent.getInstance().setValue(PREFERRED_MODEL,
+            PropertiesComponent.getInstance().setValue(provider.modelPreference(),
                     reasoning.isBlank() ? model : model + "[" + reasoning + "]");
         }
     }
@@ -1010,10 +1074,16 @@ final class AcpChat implements Disposable, AcpSession.Client {
             return CompletableFuture.failedFuture(new IOException("Codex is not connected."));
         }
         var id = sessionId;
+        var statusParameters = object("sessionId", id, "cwd", directory.toString(), "provider", provider.id());
+        var model = selectionFor(Setting.MODEL);
+        if (model != null && !model.current().isBlank()) {
+            statusParameters.addProperty("model", model.current());
+        }
         var context = new StringBuilder();
         for (var setting : Setting.values()) {
             var selection = selectionFor(setting);
-            if (selection != null && !selection.current().isBlank()) {
+            if (selection != null && !selection.current().isBlank()
+                    && (provider == Provider.CODEX || setting == Setting.MODE || setting == Setting.COLLABORATION)) {
                 var selected = selection.selected();
                 context.append("**").append(setting.label).append(":** ")
                         .append(selected == null ? selection.current() : selected.label()).append("  \n");
@@ -1023,9 +1093,10 @@ final class AcpChat implements Disposable, AcpSession.Client {
         if (!id.isBlank()) {
             context.append("**Session:** ").append(id).append("  \n");
         }
-        return active.request("_codex_acp/status", object("sessionId", id, "cwd", directory.toString()))
+        return active.request("_codex_acp/status", statusParameters)
                 .orTimeout(30, TimeUnit.SECONDS)
                 .thenApply(result -> {
+                    result.addProperty("provider", provider.id());
                     result.addProperty("localContext", context.toString());
                     return result;
                 });
@@ -1152,6 +1223,7 @@ final class AcpChat implements Disposable, AcpSession.Client {
                         this.title = title;
                         titleChanged.accept(title);
                     }
+                    showSessionFailure(sessionFailure(update));
                 }
                 case "config_option_update" -> showConfig(update);
                 case "available_commands_update" -> {
@@ -1167,6 +1239,25 @@ final class AcpChat implements Disposable, AcpSession.Client {
                 default -> transcript.update(update);
             }
         });
+    }
+
+    private static JsonObject sessionFailure(JsonObject message) {
+        var metadata = object(message, "_meta");
+        var failure = object(object(object(metadata, "jetbrains"), "air"), "sessionFailure");
+        return "error".equals(string(failure, "severity")) ? failure : null;
+    }
+
+    private void showSessionFailure(JsonObject failure) {
+        if (failure == null) {
+            return;
+        }
+        var id = string(failure, "id");
+        if (!id.isBlank() && id.equals(lastSessionFailureId)) {
+            return;
+        }
+        lastSessionFailureId = id;
+        var title = string(failure, "title");
+        transcript.systemMessage(title.isBlank() ? "The response failed." : title);
     }
 
     @Override public CompletableFuture<JsonObject> request(String method, JsonObject params) {
@@ -1201,7 +1292,7 @@ final class AcpChat implements Disposable, AcpSession.Client {
         }
     }
 
-    private void setBusy(boolean value, String message) {
+    void setBusy(boolean value, String message) {
         busy = value;
         var progress = value ? message : "";
         status.setText(progress);
@@ -1216,6 +1307,7 @@ final class AcpChat implements Disposable, AcpSession.Client {
     private void updateControls() {
         sendToolbar.updateActionsAsync();
         attach.setEnabled(prompt.isEditable());
+        providerSelector.setEnabled(!busy && prompt.isEditable());
         status.setVisible(!status.getText().isBlank());
         updateWorkingIndicator();
         refreshSlashCommands();

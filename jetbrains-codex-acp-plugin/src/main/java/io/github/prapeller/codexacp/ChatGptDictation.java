@@ -6,7 +6,6 @@ import com.google.gson.JsonParser;
 import com.intellij.openapi.progress.ProgressIndicator;
 
 import javax.sound.sampled.AudioFileFormat;
-import javax.sound.sampled.AudioFormat;
 import javax.sound.sampled.AudioInputStream;
 import javax.sound.sampled.AudioSystem;
 import java.io.ByteArrayOutputStream;
@@ -29,7 +28,6 @@ final class ChatGptDictation {
     private static final URI ENDPOINT = URI.create("https://chatgpt.com/backend-api/transcribe");
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(45);
     private static final Pattern BEARER = Pattern.compile("[A-Za-z0-9._~+/-]+=*");
-    private static final AudioFormat FORMAT = new AudioFormat(DictationRecording.SAMPLE_RATE, 16, 1, true, false);
     private static final HttpClient CLIENT = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
             .followRedirects(HttpClient.Redirect.NEVER)
@@ -70,7 +68,9 @@ final class ChatGptDictation {
         body.writeBytes(("--" + boundary + "\r\n"
                 + "Content-Disposition: form-data; name=\"file\"; filename=\"dictation.wav\"\r\n"
                 + "Content-Type: audio/wav\r\n\r\n").getBytes(StandardCharsets.UTF_8));
-        try (var stream = new AudioInputStream(Files.newInputStream(audio), FORMAT, Files.size(audio) / FORMAT.getFrameSize())) {
+        var format = DictationRecording.TRANSCRIPTION_FORMAT;
+        long frames = Files.size(audio) / format.getFrameSize();
+        try (var stream = new AudioInputStream(Files.newInputStream(audio), format, frames)) {
             AudioSystem.write(stream, AudioFileFormat.Type.WAVE, body);
         }
         body.writeBytes(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
@@ -80,7 +80,7 @@ final class ChatGptDictation {
                 .header("Authorization", "Bearer " + token)
                 .header("Content-Type", "multipart/form-data; boundary=" + boundary)
                 .header("Accept", "application/json")
-                .header("User-Agent", "codex-acp-jetbrains/0.0.1")
+                .header("User-Agent", "codex-acp-jetbrains/0.0.2")
                 .POST(HttpRequest.BodyPublishers.ofByteArray(body.toByteArray()))
                 .build();
         var response = send(request, indicator);

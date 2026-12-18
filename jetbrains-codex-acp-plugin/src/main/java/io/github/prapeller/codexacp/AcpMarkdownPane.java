@@ -20,10 +20,10 @@ import javax.swing.text.StyleConstants;
 import javax.swing.text.View;
 import javax.swing.text.ViewFactory;
 import javax.swing.text.html.HTML;
+import javax.swing.text.html.HTMLDocument;
 import javax.swing.text.html.HTMLEditorKit;
 import javax.swing.text.html.InlineView;
 import javax.swing.text.html.ParagraphView;
-import javax.swing.text.html.StyleSheet;
 import java.awt.Color;
 import java.awt.Dimension;
 import java.util.List;
@@ -35,11 +35,7 @@ final class AcpMarkdownPane extends JEditorPane {
             .extensions(List.of(TablesExtension.create(), StrikethroughExtension.create())).build();
 
     AcpMarkdownPane() {
-        var kit = new WrappingHtmlKit();
-        var css = new StyleSheet();
-        css.addStyleSheet(kit.getStyleSheet());
-        kit.setStyleSheet(css);
-        setEditorKit(kit);
+        setEditorKit(new WrappingHtmlKit());
         setEditable(false);
         setOpaque(false);
         setFont(JBUI.Fonts.label());
@@ -52,6 +48,8 @@ final class AcpMarkdownPane extends JEditorPane {
         var mono = EditorColorsManager.getInstance().getGlobalScheme().getFont(EditorFontType.PLAIN);
         var code = JBColor.namedColor("Panel.background", new JBColor(0xf4f5f7, 0x2b2d30));
         var link = JBColor.namedColor("Link.activeForeground", new JBColor(0x315fbd, 0x7aa7ff));
+        // The editor kit's default stylesheet is shared across the IDE.
+        var css = ((HTMLDocument) getDocument()).getStyleSheet();
         css.addRule("body { margin: 0; }");
         css.addRule("p, ul, ol, blockquote, pre { margin-top: 0; margin-bottom: 5px; }");
         css.addRule("pre, code { font-family: '" + mono.getFamily() + "'; background-color: " + hex(code) + "; }");

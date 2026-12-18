@@ -3,8 +3,6 @@ package io.github.prapeller.codexacp;
 import com.google.gson.JsonObject;
 import com.intellij.icons.AllIcons;
 import com.intellij.ide.BrowserUtil;
-import com.intellij.openapi.editor.colors.EditorColorsManager;
-import com.intellij.openapi.editor.colors.EditorFontType;
 import com.intellij.openapi.fileEditor.OpenFileDescriptor;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.vfs.LocalFileSystem;
@@ -32,6 +30,7 @@ import java.awt.BorderLayout;
 import java.awt.Component;
 import java.awt.Dimension;
 import java.awt.EventQueue;
+import java.awt.Font;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
 import java.awt.GridBagLayout;
@@ -64,6 +63,8 @@ final class AcpTranscript extends JLayeredPane {
     private static final JBColor USER_BACKGROUND = new JBColor(0xe9ebef, 0x32353b);
     private static final JBColor SYSTEM_BACKGROUND = new JBColor(0xffe6ed, 0x4a2d38);
     private static final JBColor TOOL_OUTPUT_BACKGROUND = new JBColor(0xf6f8fa, 0x26282d);
+    private static final JBColor COMMAND_FOREGROUND = JBColor.namedColor("Link.activeForeground",
+            new JBColor(0x315fbd, 0x7aa7ff));
     private static final JBColor CARD_OUTLINE = new JBColor(0xcfd7e2, 0x454954);
     private static final javax.swing.Icon TOOL_FAILED = IconUtil.colorize(AllIcons.General.Close,
             new JBColor(0xdb3b4b, 0xf75464), false, false);
@@ -242,6 +243,10 @@ final class AcpTranscript extends JLayeredPane {
         }
         var changes = new LinkedHashMap<Path, AcpDiff>();
         for (var tool : finished.tools) {
+            if ("in_progress".equals(tool.status)) {
+                tool.status = "interrupted";
+                tool.updateTitle();
+            }
             if ("completed".equals(tool.status)) {
                 tool.diffs.forEach((path, diff) -> changes.merge(path, diff, AcpDiff::followedBy));
                 if (tool.editsFiles && (tool.diffs.isEmpty() || !tool.fileLocations.isEmpty())) {
@@ -331,10 +336,26 @@ final class AcpTranscript extends JLayeredPane {
     }
 
     static void styleCommandText(JBTextArea text) {
-        var editorFont = EditorColorsManager.getInstance().getGlobalScheme().getFont(EditorFontType.PLAIN);
-        text.setFont(editorFont.deriveFont(JBUI.Fonts.label().getSize2D()));
+        styleToolText(text);
+        text.setForeground(COMMAND_FOREGROUND);
+    }
+
+    private static void styleToolText(JBTextArea text) {
+        text.setFont(JBUI.Fonts.label());
         text.setBackground(TOOL_OUTPUT_BACKGROUND);
         text.setBorder(JBUI.Borders.empty(7, 9));
+    }
+
+    private static JPanel toolSection(String title, JBTextArea text) {
+        var heading = new JBLabel(title);
+        heading.setFont(JBUI.Fonts.smallFont().deriveFont(Font.BOLD));
+        heading.setBorder(JBUI.Borders.empty(6, 9, 0, 9));
+        var section = new JPanel(new BorderLayout());
+        section.setBackground(TOOL_OUTPUT_BACKGROUND);
+        section.add(heading, BorderLayout.NORTH);
+        section.add(text, BorderLayout.CENTER);
+        section.setVisible(false);
+        return section;
     }
 
     List<AcpDiff> fileChangesSince(String cursor) throws IOException {
@@ -743,12 +764,16 @@ final class AcpTranscript extends JLayeredPane {
         private record FileCard(JPanel component, JBLabel status) {}
 
         private final Row row = add("Tool", "", false);
+        private final JPanel details = new JPanel(new BorderLayout(0, JBUI.scale(5)));
+        private final JBTextArea commandText = new JBTextArea();
         private final JBTextArea output = new JBTextArea();
-        private final ActionLink toggle = new ActionLink("Tool", (ActionListener) event -> toggleOutput());
+        private final JPanel commandSection;
+        private final JPanel outputSection;
+        private final ActionLink toggle = new ActionLink("Tool", (ActionListener) event -> toggleDetails());
         private final JBLabel statusMark = new JBLabel();
         private String title = "Tool";
         private String status = "";
-        private boolean hasOutput;
+        private boolean hasDetails;
         private boolean editsFiles;
         private final LinkedHashMap<Path, AcpDiff> diffs = new LinkedHashMap<>();
         private final HashMap<Path, FileCard> fileRows = new HashMap<>();
@@ -756,14 +781,19 @@ final class AcpTranscript extends JLayeredPane {
         private final LinkedHashSet<Path> permissionDiffPaths = new LinkedHashSet<>();
 
         ToolCard() {
+            commandText.setEditable(false);
+            commandText.setLineWrap(true);
+            commandText.setWrapStyleWord(true);
+            commandText.getAccessibleContext().setAccessibleName("Command");
+            styleCommandText(commandText);
             output.setEditable(false);
             output.setLineWrap(true);
             output.setWrapStyleWord(true);
-            styleCommandText(output);
+            output.getAccessibleContext().setAccessibleName("Output");
+            styleToolText(output);
             if (output.getCaret() instanceof DefaultCaret caret) {
                 caret.setUpdatePolicy(DefaultCaret.NEVER_UPDATE);
             }
-            output.setVisible(false);
             toggle.putClientProperty("html.disable", true);
             toggle.setFont(JBUI.Fonts.label());
             toggle.setIcon(AllIcons.General.ChevronRight);
@@ -779,26 +809,39 @@ final class AcpTranscript extends JLayeredPane {
             row.controls.add(statusMark, BorderLayout.WEST);
             row.controls.add(header, BorderLayout.CENTER);
             row.remove(row.markdownPane);
-            row.add(output, BorderLayout.CENTER);
+            details.setOpaque(false);
+            commandSection = toolSection("> Command", commandText);
+            outputSection = toolSection("Output", output);
+            details.add(commandSection, BorderLayout.NORTH);
+            details.add(outputSection, BorderLayout.CENTER);
+            details.setVisible(false);
+            row.add(details, BorderLayout.CENTER);
         }
 
-        private void toggleOutput() {
-            boolean expanded = !output.isVisible();
-            output.setVisible(expanded);
+        private void toggleDetails() {
+            boolean expanded = !details.isVisible();
+            details.setVisible(expanded);
             toggle.setIcon(expanded ? AllIcons.General.ChevronDown : AllIcons.General.ChevronRight);
-            toggle.setToolTipText(expanded ? "Collapse command output" : "Expand command output");
+            toggle.setToolTipText(expanded ? "Collapse details" : "Expand details");
             row.revalidate();
             row.repaint();
         }
 
         void updateTitle() {
             var icon = switch (status) {
+                case "in_progress" -> AnimatedIcon.Default.INSTANCE;
                 case "completed" -> AllIcons.General.InspectionsOK;
-                case "failed" -> TOOL_FAILED;
+                case "failed", "interrupted" -> TOOL_FAILED;
                 default -> null;
             };
             var label = icon != null || status.isBlank() ? title : title + " · " + status.replace('_', ' ');
-            var hint = icon == null ? null : "completed".equals(status) ? "Completed" : "Failed";
+            var hint = switch (status) {
+                case "in_progress" -> "Running";
+                case "completed" -> "Completed";
+                case "failed" -> "Failed";
+                case "interrupted" -> "Interrupted";
+                default -> null;
+            };
             statusMark.setIcon(icon);
             statusMark.setToolTipText(hint);
             statusMark.getAccessibleContext().setAccessibleName(hint);
@@ -808,7 +851,7 @@ final class AcpTranscript extends JLayeredPane {
         }
 
         private void refreshFileCards() {
-            row.controls.setVisible(fileRows.isEmpty() || hasOutput);
+            row.controls.setVisible(fileRows.isEmpty() || hasDetails);
             for (var file : fileRows.values()) {
                 var mark = file.status();
                 switch (status) {
@@ -906,22 +949,33 @@ final class AcpTranscript extends JLayeredPane {
             var rawInput = object(update, "rawInput");
             var command = string(rawInput, "command");
             if (!command.isBlank()) {
-                result.insert(0, command + "\n");
+                if (!command.equals(commandText.getText())) {
+                    commandText.setText(command);
+                    commandText.setCaretPosition(0);
+                }
+                commandSection.setVisible(true);
             }
             var metadata = object(update, "_meta");
             for (var key : List.of("terminal_output", "terminal_output_delta", "mcp_output_delta")) {
                 result.append(string(object(metadata, key), "data"));
             }
-            if (!result.isEmpty()) {
-                var text = result.toString();
+            var text = result.toString();
+            var rawOutput = string(update, "rawOutput");
+            if (text.isBlank() && !rawOutput.isBlank()) {
+                text = rawOutput;
+            }
+            if (!text.isEmpty()) {
                 output.append(text);
-                if (!hasOutput && !text.isBlank()) {
-                    hasOutput = true;
-                    row.setBorder(transcriptCardBorder());
-                    row.title.setVisible(false);
-                    toggle.setVisible(true);
-                    toggle.setToolTipText("Expand command output");
+                if (!text.isBlank()) {
+                    outputSection.setVisible(true);
                 }
+            }
+            if (!hasDetails && (!command.isBlank() || !text.isBlank())) {
+                hasDetails = true;
+                row.setBorder(transcriptCardBorder());
+                row.title.setVisible(false);
+                toggle.setVisible(true);
+                toggle.setToolTipText("Expand details");
             }
             refreshFileCards();
         }

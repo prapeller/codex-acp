@@ -44,26 +44,27 @@ public final class AcpTerminal implements AcpCli {
     }
 
     @Override public CompletableFuture<Terminal> open(Disposable owner, ManagedAgentRuntime.Launch launch,
-                                                      Path directory, String sessionId, String projectId,
+                                                      Path directory, String sessionId, String projectId, List<String> config,
                                                       boolean readOnly, Runnable exited) {
         if (!sessionId.isBlank()) {
-            return CompletableFuture.completedFuture(openWidget(owner, launch, directory, sessionId, null, readOnly, exited));
+            return CompletableFuture.completedFuture(openWidget(owner, launch, directory, sessionId, null, config, readOnly, exited));
         }
         try {
-            var relay = new SessionRelay(launch, directory, projectId);
+            var relay = new SessionRelay(launch, directory, projectId, config);
             Disposer.register(owner, relay);
             relay.start();
             return relay.ready.orTimeout(10, TimeUnit.SECONDS).thenApplyAsync(
-                    ignored -> openWidget(owner, launch, directory, "", relay, readOnly, exited), SwingUtilities::invokeLater);
+                    ignored -> openWidget(owner, launch, directory, "", relay, config, readOnly, exited), SwingUtilities::invokeLater);
         } catch (IOException failure) {
             return CompletableFuture.failedFuture(failure);
         }
     }
 
     private Terminal openWidget(Disposable owner, ManagedAgentRuntime.Launch launch, Path directory, String sessionId,
-                                SessionRelay relay, boolean readOnly, Runnable exited) {
+                                SessionRelay relay, List<String> config, boolean readOnly, Runnable exited) {
         var command = new ArrayList<>(List.of(launch.node().toString(), launch.launcher().toString(),
                 "cli"));
+        command.addAll(config);
         if (relay == null) {
             command.add("resume");
         } else {
@@ -96,11 +97,13 @@ public final class AcpTerminal implements AcpCli {
         private volatile JsonElement startRequest;
         private volatile String sessionId = "";
 
-        SessionRelay(ManagedAgentRuntime.Launch launch, Path directory, String projectId) throws IOException {
+        SessionRelay(ManagedAgentRuntime.Launch launch, Path directory, String projectId, List<String> config) throws IOException {
             super(new InetSocketAddress("127.0.0.1", 0), 1);
             this.projectId = projectId;
-            process = new ProcessBuilder(launch.node().toString(), launch.launcher().toString(),
-                    "cli", "app-server", "--listen", "stdio://")
+            var command = new ArrayList<>(List.of(launch.node().toString(), launch.launcher().toString(), "cli"));
+            command.addAll(config);
+            command.addAll(List.of("app-server", "--listen", "stdio://"));
+            process = new ProcessBuilder(command)
                     .directory(directory.toFile()).redirectError(ProcessBuilder.Redirect.DISCARD).start();
             requests = process.outputWriter(StandardCharsets.UTF_8);
         }

@@ -7,6 +7,7 @@ import com.intellij.ui.JBColor;
 import com.intellij.util.IconUtil;
 import com.intellij.util.ui.JBUI;
 
+import javax.swing.BorderFactory;
 import javax.swing.Icon;
 import javax.swing.JButton;
 import javax.swing.JTextPane;
@@ -146,19 +147,40 @@ class AcpMessagePane extends JTextPane {
             this.attachment = attachment;
             setUI(new BasicButtonUI());
             var icon = icon(attachment);
+            boolean image = icon == AllIcons.FileTypes.Image;
             if (icon.getIconHeight() > maxHeight) {
                 icon = IconUtil.scale(icon, this, (float) maxHeight / icon.getIconHeight());
             }
             setIcon(icon);
-            setBorder(JBUI.Borders.empty(0, 1));
             setMargin(JBUI.emptyInsets());
-            var size = new Dimension(icon.getIconWidth() + JBUI.scale(2), icon.getIconHeight());
+            if (image) {
+                var outline = JBColor.namedColor("Component.borderColor", new JBColor(0xa9b8cb, 0x626e80));
+                var frame = BorderFactory.createCompoundBorder(
+                        BorderFactory.createLineBorder(outline, JBUI.scale(1), true), JBUI.Borders.empty(1, 4));
+                setBorder(BorderFactory.createCompoundBorder(JBUI.Borders.empty(0, 2), frame));
+            } else {
+                setBorder(JBUI.Borders.empty(0, 1));
+            }
+            var insets = getInsets();
+            var size = new Dimension(icon.getIconWidth() + insets.left + insets.right, icon.getIconHeight());
+            if (image) {
+                var name = attachment.name();
+                setFont(JBUI.Fonts.smallFont());
+                putClientProperty("html.disable", true);
+                setIconTextGap(JBUI.scale(4));
+                setText(name);
+                var metrics = getFontMetrics(getFont());
+                size.width += getIconTextGap() + Math.min(metrics.stringWidth(name), metrics.stringWidth("Image 000.png"));
+                size.height = Math.max(size.height, metrics.getHeight());
+            }
+            size.height += insets.top + insets.bottom;
             setMinimumSize(size);
             setPreferredSize(size);
             setMaximumSize(size);
-            setAlignmentY(1.0f);
+            int baseline = image ? getBaseline(size.width, size.height) : -1;
+            setAlignmentY(baseline < 0 ? 1.0f : (float) baseline / size.height);
             setContentAreaFilled(false);
-            setBorderPainted(false);
+            setBorderPainted(image);
             setRequestFocusEnabled(false);
             setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
             setToolTipText(attachment.name());

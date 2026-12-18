@@ -32,13 +32,13 @@ final class CodexHistory {
             "subAgent", "subAgentReview", "subAgentCompact", "subAgentThreadSpawn", "subAgentOther");
 
     record Session(String id, String title, String cwd, Instant updatedAt, boolean archived, String rolloutPath,
-                   String projectId, String parentId) {
+                   String projectId, String parentId, String modelProvider) {
         Session withArchived(boolean value) {
-            return new Session(id, title, cwd, updatedAt, value, rolloutPath, projectId, parentId);
+            return new Session(id, title, cwd, updatedAt, value, rolloutPath, projectId, parentId, modelProvider);
         }
 
         Session withTitle(String value) {
-            return new Session(id, value, cwd, updatedAt, archived, rolloutPath, projectId, parentId);
+            return new Session(id, value, cwd, updatedAt, archived, rolloutPath, projectId, parentId, modelProvider);
         }
     }
 
@@ -134,7 +134,7 @@ final class CodexHistory {
         }
         return new Session(id, title.isBlank() ? id : title, string(thread, "cwd"),
                 Instant.ofEpochSecond(thread.get("updatedAt").getAsLong()), archived, string(thread, "path"),
-                string(thread, "projectId"), parent);
+                string(thread, "projectId"), parent, string(thread, "modelProvider"));
     }
 
     private static String forkParent(Request server, JsonObject thread, boolean verify) throws IOException {
@@ -323,16 +323,21 @@ final class CodexHistory {
         return new ProjectGroup(string(data, "id"), string(data, "name"), List.copyOf(roots), Map.copyOf(relocations));
     }
 
-    static Session fork(Path projectDir, String originalId) throws IOException {
-        try (var server = CodexAppServer.openManaged(projectDir)) {
+    static Session fork(Path projectDir, String originalId, String targetProvider) throws IOException {
+        try (var server = CodexAppServer.openManaged(projectDir, targetProvider)) {
             var params = new JsonObject();
             params.addProperty("threadId", originalId);
             var original = CodexAppServer.object(server.request("thread/read", params), "thread");
             if (!originalId.equals(string(original, "id"))) {
                 throw new IOException("Codex did not return the chat to fork.");
             }
-            var cwd = CodexChatFolders.workingFolder(originalId, string(original, "cwd"));
+            var cwd = targetProvider == null ? CodexChatFolders.workingFolder(originalId, string(original, "cwd")) : projectDir;
             params.addProperty("excludeTurns", true);
+            if (targetProvider != null) {
+                params.addProperty("modelProvider", targetProvider);
+            } else if ("ollama".equals(string(original, "modelProvider"))) {
+                params.addProperty("modelProvider", "ollama");
+            }
             if (cwd != null) {
                 params.addProperty("cwd", cwd.toString());
             }
@@ -342,8 +347,11 @@ final class CodexHistory {
                 throw new IOException("Codex did not return a new session for the branch.");
             }
             var saved = session(fork, false, originalId);
+            if (targetProvider != null && !targetProvider.equals(saved.modelProvider())) {
+                throw new IOException("Codex did not open the branch with the selected provider.");
+            }
             return new Session(saved.id(), session(original, false, "").title() + " (branch)", saved.cwd(), saved.updatedAt(), saved.archived(),
-                    saved.rolloutPath(), saved.projectId(), saved.parentId());
+                    saved.rolloutPath(), saved.projectId(), saved.parentId(), saved.modelProvider());
         }
     }
 

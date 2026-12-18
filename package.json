@@ -1,6 +1,6 @@
 {
   "name": "@prapeller/codex-acp",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "private": true,
   "description": "Bundled ACP runtime for the JetBrains Codex ACP Plugin",
   "license": "Apache-2.0",
