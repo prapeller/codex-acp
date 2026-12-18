@@ -86,7 +86,7 @@ final class DictationRecording {
         }
     }
 
-    private static TargetDataLine openMicrophone() throws IOException {
+    static TargetDataLine openMicrophone() throws IOException {
         Exception lastFailure = null;
         for (var format : CAPTURE_FORMATS) {
             TargetDataLine microphone = null;

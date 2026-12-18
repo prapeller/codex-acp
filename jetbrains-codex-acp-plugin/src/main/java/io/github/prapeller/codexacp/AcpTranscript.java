@@ -114,7 +114,7 @@ final class AcpTranscript extends JLayeredPane {
 
         jumpToLatest.setMargin(JBUI.emptyInsets());
         jumpToLatest.setRequestFocusEnabled(false);
-        jumpToLatest.setToolTipText("Jump to latest message");
+        AcpTooltip.set(jumpToLatest, "Jump to latest message");
         jumpToLatest.getAccessibleContext().setAccessibleName("Jump to latest message");
         jumpToLatest.setVisible(false);
         jumpToLatest.addActionListener(event -> {
@@ -124,7 +124,7 @@ final class AcpTranscript extends JLayeredPane {
         add(jumpToLatest, PALETTE_LAYER);
 
         working.setIcon(AnimatedIcon.Big.INSTANCE);
-        working.setToolTipText("Codex is working");
+        AcpTooltip.set(working, "Codex is working");
         working.getAccessibleContext().setAccessibleName("Codex is working");
         working.setVisible(false);
         add(working, PALETTE_LAYER);
@@ -224,10 +224,14 @@ final class AcpTranscript extends JLayeredPane {
         row.repaint();
     }
 
-    void userPrompt(AcpMessage message) {
+    void userPrompt(AcpMessage message, AcpMessage display) {
         lastPrompt = add("You", "", true);
-        lastPrompt.plainPane.setMessage(message);
+        if (message != display) lastPrompt.originalPrompt = message;
+        lastPrompt.plainPane.setMessage(display);
+        lastPrompt.revalidate();
         turn = new TurnChanges(lastPrompt);
+        followLatest = true;
+        updateScrollState();
     }
 
     void historyLoaded() {
@@ -291,13 +295,13 @@ final class AcpTranscript extends JLayeredPane {
             var rollback = rollbackButton("Roll Back File Changes");
             if (prompt.missingFileChanges || diskChanges.stream().anyMatch(diff -> !diff.canRestore())) {
                 rollback.setEnabled(false);
-                rollback.setToolTipText("File rollback requires the original and updated file contents for every change.");
+                AcpTooltip.set(rollback, "File rollback requires the original and updated file contents for every change.");
             }
             rollback.addActionListener(event -> {
                 if (restore.test(diskChanges)) {
                     prompt.fileChanges = List.of();
                     rollback.setEnabled(false);
-                    rollback.setToolTipText("File changes rolled back.");
+                    AcpTooltip.set(rollback, "File changes rolled back.");
                     rollback.getAccessibleContext().setAccessibleName("File changes rolled back.");
                 }
             });
@@ -321,7 +325,7 @@ final class AcpTranscript extends JLayeredPane {
         button.setMargin(JBUI.emptyInsets());
         button.setBorder(JBUI.Borders.empty());
         button.setContentAreaFilled(false);
-        button.setToolTipText(name);
+        AcpTooltip.set(button, name);
         button.getAccessibleContext().setAccessibleName(name);
         return button;
     }
@@ -394,6 +398,7 @@ final class AcpTranscript extends JLayeredPane {
                 lastPrompt = null;
                 rows.revalidate();
                 rows.repaint();
+                if (row.originalPrompt != null) return row.originalPrompt;
                 return row.plainPane == null ? AcpMessage.EMPTY : row.plainPane.message();
             }
         }
@@ -618,6 +623,7 @@ final class AcpTranscript extends JLayeredPane {
         private final Timer renderTimer;
         private final AcpMarkdownPane markdownPane;
         private final AcpMessagePane plainPane;
+        private AcpMessage originalPrompt;
         private final JButton rollback;
         private String cursor = "";
         private List<AcpDiff> fileChanges = List.of();
@@ -717,13 +723,13 @@ final class AcpTranscript extends JLayeredPane {
         void setCursor(String value) {
             cursor = value;
             rollback.setEnabled(true);
-            rollback.setToolTipText("Roll Back Chat and Files");
+            AcpTooltip.set(rollback, "Roll Back Chat and Files");
         }
 
         void finish() {
             if (cursor.isEmpty()) {
                 rollback.setEnabled(false);
-                rollback.setToolTipText("Codex did not provide a rewind point for this message.");
+                AcpTooltip.set(rollback, "Codex did not provide a rewind point for this message.");
             }
             rollback.setVisible(true);
         }
@@ -752,6 +758,18 @@ final class AcpTranscript extends JLayeredPane {
                     painter.dispose();
                 }
             }
+        }
+
+        @Override public Dimension getPreferredSize() {
+            if (plainPane == null || viewportWidth <= 0) {
+                return super.getPreferredSize();
+            }
+            var insets = getInsets();
+            var layout = (BorderLayout) getLayout();
+            var actions = layout.getLayoutComponent(BorderLayout.EAST).getPreferredSize();
+            int contentWidth = viewportWidth - insets.left - insets.right - actions.width - layout.getHgap();
+            int height = Math.max(plainPane.preferredHeightAtWidth(contentWidth), actions.height);
+            return new Dimension(viewportWidth, insets.top + height + insets.bottom);
         }
 
         @Override
@@ -822,7 +840,7 @@ final class AcpTranscript extends JLayeredPane {
             boolean expanded = !details.isVisible();
             details.setVisible(expanded);
             toggle.setIcon(expanded ? AllIcons.General.ChevronDown : AllIcons.General.ChevronRight);
-            toggle.setToolTipText(expanded ? "Collapse details" : "Expand details");
+            AcpTooltip.set(toggle, expanded ? "Collapse details" : "Expand details");
             row.revalidate();
             row.repaint();
         }
@@ -843,7 +861,7 @@ final class AcpTranscript extends JLayeredPane {
                 default -> null;
             };
             statusMark.setIcon(icon);
-            statusMark.setToolTipText(hint);
+            AcpTooltip.set(statusMark, hint);
             statusMark.getAccessibleContext().setAccessibleName(hint);
             statusMark.setVisible(icon != null);
             toggle.setText(label);
@@ -857,18 +875,18 @@ final class AcpTranscript extends JLayeredPane {
                 switch (status) {
                     case "completed" -> {
                         mark.setIcon(AllIcons.General.InspectionsOK);
-                        mark.setToolTipText("Patch applied");
+                        AcpTooltip.set(mark, "Patch applied");
                     }
                     case "failed" -> {
                         mark.setIcon(AllIcons.General.Error);
-                        mark.setToolTipText("Patch failed or was declined");
+                        AcpTooltip.set(mark, "Patch failed or was declined");
                     }
                     default -> {
                         mark.setIcon(null);
-                        mark.setToolTipText(null);
+                        AcpTooltip.set(mark, null);
                     }
                 }
-                mark.getAccessibleContext().setAccessibleName(mark.getToolTipText());
+                mark.getAccessibleContext().setAccessibleName(AcpTooltip.text(mark));
                 mark.setVisible(mark.getIcon() != null);
             }
         }
@@ -975,7 +993,7 @@ final class AcpTranscript extends JLayeredPane {
                 row.setBorder(transcriptCardBorder());
                 row.title.setVisible(false);
                 toggle.setVisible(true);
-                toggle.setToolTipText("Expand details");
+                AcpTooltip.set(toggle, "Expand details");
             }
             refreshFileCards();
         }

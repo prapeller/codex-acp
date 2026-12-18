@@ -105,7 +105,7 @@ final class AcpDiff {
         var name = path.getFileName().toString();
         var link = new ActionLink(name, (ActionListener) event -> open(project, directory));
         link.putClientProperty("html.disable", true);
-        link.setToolTipText(path.toString());
+        AcpTooltip.set(link, path.toString());
         var icon = FileTypeManager.getInstance().getFileTypeByFileName(name).getIcon();
         link.setIcon(icon == null ? AllIcons.FileTypes.Any_type : icon);
         row.add(link, BorderLayout.CENTER);

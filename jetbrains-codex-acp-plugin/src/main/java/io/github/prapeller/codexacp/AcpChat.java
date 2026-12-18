@@ -22,6 +22,10 @@ import com.intellij.openapi.diagnostic.Logger;
 import com.intellij.openapi.fileChooser.FileChooser;
 import com.intellij.openapi.fileChooser.FileChooserDescriptor;
 import com.intellij.openapi.project.Project;
+import com.intellij.openapi.progress.EmptyProgressIndicator;
+import com.intellij.openapi.progress.ProgressIndicator;
+import com.intellij.openapi.progress.ProgressManager;
+import com.intellij.openapi.progress.Task;
 import com.intellij.openapi.project.DumbAwareAction;
 import com.intellij.openapi.ui.DialogWrapper;
 import com.intellij.openapi.ui.Messages;
@@ -42,6 +46,9 @@ import javax.swing.Icon;
 import javax.swing.JButton;
 import javax.swing.JComponent;
 import javax.swing.JPanel;
+import javax.swing.JFrame;
+import javax.swing.JWindow;
+import javax.swing.Timer;
 import javax.swing.JScrollPane;
 import javax.swing.KeyStroke;
 import javax.swing.SwingConstants;
@@ -59,6 +66,9 @@ import java.awt.Graphics;
 import java.awt.Graphics2D;
 import java.awt.GridBagLayout;
 import java.awt.RenderingHints;
+import java.awt.Rectangle;
+import java.awt.GraphicsEnvironment;
+import java.awt.Window;
 import java.awt.Toolkit;
 import java.awt.event.ActionEvent;
 import java.awt.event.ComponentAdapter;
@@ -80,6 +90,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 import static io.github.prapeller.codexacp.AcpSession.array;
 import static io.github.prapeller.codexacp.AcpSession.object;
@@ -95,6 +106,9 @@ final class AcpChat implements Disposable, AcpSession.Client {
     private static final String NORMAL_SPEED = "normal";
     private static final Icon SEND_ICON = new SendIcon();
     private static final int MIN_TRANSCRIPT_HEIGHT = 48;
+    private static final String VIDEO_SIGN_IN_NOTICE = ChatGptDictation.VIDEO_AUDIO_HINT
+            + " Open an OpenAI chat and choose Status → Sign In. "
+            + "Turn off Microphone to send a recording without audio or a ChatGPT sign-in.";
 
     private final Project project;
     private final Path directory;
@@ -104,6 +118,7 @@ final class AcpChat implements Disposable, AcpSession.Client {
     private final boolean openedSavedChat;
     private final Consumer<Provider> providerChanged;
     private final Consumer<String> titleChanged;
+    private final Predicate<AcpChat> reconnectContext;
     private final AcpApproval approvals;
     private final AcpTranscript transcript;
     private final AcpSlashCommands slashCommands;
@@ -115,13 +130,36 @@ final class AcpChat implements Disposable, AcpSession.Client {
     private final Map<String, Selection> selections = new HashMap<>();
     private final ActionToolbar sendToolbar;
     private final JButton attach = iconButton(AllIcons.General.Add, "Attach files");
+    private final JButton screenshot = iconButton(new ScreenshotIcon(), "Take screenshot");
+    private final JButton screencast = iconButton(new ScreenshotIcon(true), "Record screen area");
+    private final JButton stopRecording = new JButton("Stop recording");
+    private final JButton cancelVideo = new JButton("Cancel");
+    private AcpScreenshotEditor screenshotEditor;
+    private boolean capturingScreenshot;
+    private boolean installingVideoTools;
+    private EmptyProgressIndicator videoPreparation;
+    private Recording recording;
+
+    private static final class Recording {
+        final EmptyProgressIndicator progress = new EmptyProgressIndicator();
+        volatile boolean stop;
+        volatile long started;
+        JFrame controller;
+        final List<JWindow> outline = new ArrayList<>();
+        Timer timer;
+    }
     private final JButton providerSelector;
+    private final JButton contextOffer = new JButton();
     private JsonArray authMethods = new JsonArray();
     private volatile AcpSession connection;
+    private boolean recordingAtLaunch;
     private volatile String sessionId;
     private volatile boolean disposed;
     private volatile boolean writer;
     private PromptTurn promptTurn;
+    private AcpContextSettings.Profile contextProfile;
+    private AcpContextSettings.Capability requestedCapability;
+    private boolean oneTurnContextUsed;
     private boolean busy;
     private boolean prompting;
     private boolean opened;
@@ -135,6 +173,7 @@ final class AcpChat implements Disposable, AcpSession.Client {
     }
 
     private static final class PromptTurn {
+        private final StringBuilder assistantTail = new StringBuilder();
         private volatile boolean cancelled;
         private boolean sent;
         private boolean finished;
@@ -183,7 +222,8 @@ final class AcpChat implements Disposable, AcpSession.Client {
     }
 
     AcpChat(Project project, Path directory, String savedId, String projectId, Provider provider,
-            Consumer<Provider> providerChanged, Consumer<String> titleChanged, Runnable openCli) {
+            Consumer<Provider> providerChanged, Consumer<String> titleChanged, Runnable openCli,
+            Predicate<AcpChat> reconnectContext) {
         this.project = project;
         this.directory = directory;
         sourceDirectory = directory;
@@ -194,6 +234,7 @@ final class AcpChat implements Disposable, AcpSession.Client {
         this.providerChanged = providerChanged;
         this.titleChanged = titleChanged;
         this.openCli = openCli;
+        this.reconnectContext = reconnectContext;
         prompt = new PromptField(project, directory);
         slashCommands = new AcpSlashCommands(prompt);
         transcript = new AcpTranscript(project, directory, () -> sourceDirectory, this::rewind, this::restoreChanges);
@@ -221,10 +262,19 @@ final class AcpChat implements Disposable, AcpSession.Client {
         var options = new JPanel(new WrapLayout(FlowLayout.LEADING, JBUI.scale(2), JBUI.scale(2)));
         options.setOpaque(false);
         options.add(attach);
+        options.add(screenshot);
+        options.add(screencast);
+        options.add(stopRecording);
+        options.add(cancelVideo);
+        stopRecording.setVisible(false);
+        cancelVideo.setVisible(false);
         providerSelector = selectorButton(provider.label, "Provider");
-        providerSelector.setToolTipText("Provider · " + provider.label);
+        AcpTooltip.set(providerSelector, "Provider · " + provider.label);
         providerSelector.addActionListener(event -> showProviders());
         options.add(providerSelector);
+        contextOffer.setVisible(false);
+        contextOffer.addActionListener(event -> applyRequestedCapability());
+        options.add(contextOffer);
         for (var setting : Setting.values()) {
             var selector = selectorButton(setting.label, setting.label);
             selector.addActionListener(event -> showChoices(setting));
@@ -322,6 +372,16 @@ final class AcpChat implements Disposable, AcpSession.Client {
             }
         });
         attach.addActionListener(event -> chooseAttachments());
+        screenshot.addActionListener(event -> openScreenshotEditor(false));
+        AcpTooltip.set(screencast, "Record screen area\n" + ChatGptDictation.VIDEO_AUDIO_HINT);
+        AcpTooltip.set(stopRecording, "Stop recording\n" + ChatGptDictation.VIDEO_AUDIO_HINT);
+        screencast.addActionListener(event -> requestRecordingArea());
+        stopRecording.addActionListener(event -> finishRecording(false));
+        cancelVideo.addActionListener(event -> {
+            if (recording != null) finishRecording(true);
+            if (videoPreparation != null) videoPreparation.cancel();
+        });
+        bindRecordingStop(root);
         updateControls();
     }
 
@@ -330,7 +390,7 @@ final class AcpChat implements Disposable, AcpSession.Client {
         handle.setOpaque(false);
         handle.setPreferredSize(JBUI.size(32, 8));
         handle.setCursor(Cursor.getPredefinedCursor(Cursor.N_RESIZE_CURSOR));
-        handle.setToolTipText("Drag to resize the message field");
+        AcpTooltip.set(handle, "Drag to resize the message field");
         var line = new JPanel();
         line.setPreferredSize(JBUI.size(28, 2));
         line.setBackground(JBColor.namedColor("Label.disabledForeground", JBColor.GRAY));
@@ -368,7 +428,7 @@ final class AcpChat implements Disposable, AcpSession.Client {
         button.setMinimumSize(size);
         button.setPreferredSize(size);
         button.setRequestFocusEnabled(false);
-        button.setToolTipText(label);
+        AcpTooltip.set(button, label);
         button.getAccessibleContext().setAccessibleName(label);
         return button;
     }
@@ -460,9 +520,10 @@ final class AcpChat implements Disposable, AcpSession.Client {
             var presentation = event.getPresentation();
             presentation.setText(prompting ? "Stop response" : "Send message");
             presentation.setIcon(prompting ? AllIcons.Run.Stop : SEND_ICON);
-            boolean hasMessage = !prompt.getText().isBlank();
+            boolean hasMessage = !prompt.message().isEmpty();
             presentation.setEnabled(prompting ? promptTurn != null && !promptTurn.cancelled
-                    : opened && !busy && !signInRequired && hasMessage);
+                    : opened && !busy && recording == null && !installingVideoTools
+                    && !signInRequired && !oneTurnContextUsed && hasMessage);
         }
 
         @Override public void actionPerformed(AnActionEvent event) {
@@ -508,13 +569,61 @@ final class AcpChat implements Disposable, AcpSession.Client {
     Provider provider() { return provider; }
     boolean hasConversation() { return promptTurn != null || openedSavedChat; }
     String title() { return title; }
+    Path settingsDirectory() { return sourceDirectory; }
     AcpMessage draft() { return prompt.message(); }
     void setDraft(AcpMessage draft) { prompt.setMessage(draft); }
     void focusPrompt() { prompt.requestFocusInWindow(); }
     void setSourceDirectory(Path directory) { sourceDirectory = directory == null ? this.directory : directory; }
     boolean isIdle() { return opened && !busy; }
-    boolean canOpenCli() { return openCli != null && isIdle() && !signInRequired && !sessionId.isBlank(); }
+    boolean canOpenCli() {
+        return openCli != null && isIdle() && !signInRequired && !sessionId.isBlank()
+                && (contextProfile == null || !contextProfile.oneTurn());
+    }
+
+    Long inputTokenWarning() {
+        if (contextProfile == null) return null;
+        var warning = contextProfile.values().get("warnAt");
+        return warning instanceof JsonPrimitive value && value.isNumber() ? value.getAsLong() : null;
+    }
     boolean isReadOnlyMode() { return "read-only".equals(selectedMode()); }
+
+    CompletableFuture<JsonObject> settingsRequest(String method, JsonObject params) {
+        var active = connection;
+        if (active == null || disposed) {
+            return CompletableFuture.failedFuture(new IOException("The chat is not connected."));
+        }
+        return active.request(method, params).orTimeout(30, TimeUnit.SECONDS);
+    }
+
+    void applyRuntimePreferences(AcpSettingsPopup.Preferences preferences) {
+        if (connection != null && !disposed) {
+            settingsRequest("_codex_acp/settings_write", preferences.toJson())
+                    .exceptionally(failure -> {
+                        LOG.debug("Could not update Codex ACP preferences", failure);
+                        return null;
+                    });
+        }
+    }
+
+    JsonObject settingsSummary() {
+        var result = object("provider", provider.id(), "cwd", sourceDirectory.toString(), "sessionId", sessionId);
+        var options = new JsonArray();
+        for (var setting : Setting.values()) {
+            var selection = selectionFor(setting);
+            if (selection == null) continue;
+            var option = object("id", setting.id, "label", setting.label, "current", selection.current());
+            var choices = new JsonArray();
+            for (var choice : selection.choices()) choices.add(object("value", choice.value(), "label", choice.label()));
+            option.add("choices", choices);
+            options.add(option);
+        }
+        result.add("options", options);
+        return result;
+    }
+
+    boolean needsRecordingReconnect(AcpSettingsPopup.Preferences preferences) {
+        return provider == Provider.CODEX && recordingAtLaunch != preferences.capture();
+    }
 
     List<String> cliConfig() {
         if (provider != Provider.OLLAMA) {
@@ -528,9 +637,9 @@ final class AcpChat implements Disposable, AcpSession.Client {
         return config;
     }
 
-    CompletableFuture<String> prepareCliHandoff() {
+    CompletableFuture<String> prepareConnectionHandoff(String statusMessage) {
         prompt.setEditable(false);
-        setBusy(true, "Opening this session in Codex CLI…");
+        setBusy(true, statusMessage);
         var id = sessionId;
         var active = connection;
         return isSavedCliSession(id).thenCompose(saved -> {
@@ -563,7 +672,7 @@ final class AcpChat implements Disposable, AcpSession.Client {
         setBusy(false, "");
     }
 
-    void cliHandoffFailed(Throwable failure) {
+    void connectionHandoffFailed(Throwable failure) {
         prompt.setEditable(true);
         report(failure);
         prompt.requestFocusInWindow();
@@ -572,6 +681,12 @@ final class AcpChat implements Disposable, AcpSession.Client {
     void open() {
         setBusy(true, "Connecting to Codex…");
         var environment = new java.util.HashMap<String, String>();
+        var preferences = AcpSettingsPopup.Preferences.load();
+        recordingAtLaunch = preferences.capture();
+        preferences.addEnvironment(environment);
+        contextProfile = AcpContextSettings.open(project, provider, sessionId);
+        contextProfile.addEnvironment(environment);
+        AcpContextSettings.addPendingUpdate(environment, provider, sessionId);
         if (projectId != null) {
             environment.put("CODEX_ACP_PROJECT_ID", projectId);
             environment.put("CODEX_ACP_PROJECT_CWD", directory.toString());
@@ -647,6 +762,13 @@ final class AcpChat implements Disposable, AcpSession.Client {
             }));
         }
         setBusy(false, "");
+        if (contextProfile != null && contextProfile.oneTurn()) {
+            var continuation = new AcpMessage(java.util.List.of(new AcpMessage.Text(
+                    "Continue my preceding request with the approved capability.")));
+            var draft = draft();
+            sendPrepared(continuation, continuation, CompletableFuture.completedFuture(continuation.content()));
+            setDraft(draft);
+        }
     }
 
     private JsonObject sessionParams() {
@@ -671,6 +793,7 @@ final class AcpChat implements Disposable, AcpSession.Client {
         }
         return active.request("session/resume", params).thenApply(result -> {
             onEdt(() -> {
+                if (provider == Provider.CODEX) AcpContextSettings.instructionsApplied(sessionId);
                 writer = true;
                 showConfig(result);
             });
@@ -679,7 +802,7 @@ final class AcpChat implements Disposable, AcpSession.Client {
     }
 
     private void send() {
-        if (busy || !opened || signInRequired) {
+        if (busy || recording != null || installingVideoTools || !opened || signInRequired || oneTurnContextUsed) {
             return;
         }
         if (canOpenCli() && "/cli".equals(prompt.getText().strip())) {
@@ -690,15 +813,66 @@ final class AcpChat implements Disposable, AcpSession.Client {
         if (current.isEmpty()) {
             return;
         }
+        if (provider == Provider.OLLAMA && contextProfile != null &&
+                !contextProfile.values().get("attachments").getAsBoolean() &&
+                current.parts().stream().anyMatch(AcpMessage.Attachment.class::isInstance)) {
+            transcript.systemMessage("Attachments are off for this chat. Remove them or change Context settings.");
+            return;
+        }
+        long videos = current.parts().stream().filter(part -> part instanceof AcpMessage.Attachment attachment
+                && attachment.value() instanceof AcpAttachment.LocalFile file && AcpVideo.isMp4(file.name())).count();
+        if (videos > 0) {
+            if (videos > 1) {
+                transcript.systemMessage("Attach one MP4 per message for video analysis.");
+            } else {
+                withVideoTools(() -> {
+                    if (!busy && opened && !signInRequired && !oneTurnContextUsed && prompt.message().equals(current)) {
+                        prepareVideo(current);
+                    }
+                });
+            }
+            return;
+        }
+        sendPrepared(current, current, CompletableFuture.supplyAsync(current::content, AppExecutorUtil.getAppExecutorService()));
+    }
+
+    private void prepareVideo(AcpMessage current) {
+        var progress = new EmptyProgressIndicator();
+        videoPreparation = progress;
+        prompt.setEditable(false);
+        setBusy(true, "Preparing video for Codex…");
+        CompletableFuture.supplyAsync(() -> {
+            try {
+                return AcpVideo.prepare(current, directory, progress);
+            } catch (IOException | InterruptedException failure) {
+                throw new CompletionException(failure);
+            }
+        }, AppExecutorUtil.getAppExecutorService()).whenComplete((content, failure) -> onEdt(() -> {
+            videoPreparation = null;
+            prompt.setEditable(true);
+            if (progress.isCanceled()) {
+                setBusy(false, "Video preparation cancelled.");
+            } else if (failure != null) {
+                var cause = failure instanceof CompletionException wrapped ? wrapped.getCause() : failure;
+                setBusy(false, cause instanceof ChatGptDictation.SignInRequiredException
+                        ? VIDEO_SIGN_IN_NOTICE : "Could not prepare MP4. " + errorMessage(cause));
+            } else {
+                sendPrepared(current, content.display(), CompletableFuture.completedFuture(content.prompt()));
+            }
+        }));
+    }
+
+    private void sendPrepared(AcpMessage current, AcpMessage display, CompletableFuture<JsonArray> prepared) {
         var turn = new PromptTurn();
         promptTurn = turn;
+        requestedCapability = null;
         prompt.setMessage(AcpMessage.EMPTY);
-        transcript.userPrompt(current);
+        transcript.userPrompt(current, display);
         prompting = true;
         setBusy(true, "");
         var active = connection;
         var mode = selectedMode();
-        CompletableFuture.supplyAsync(current::content, AppExecutorUtil.getAppExecutorService())
+        prepared
                 .thenCompose(content -> writeSession(mode).thenComposeAsync(result -> {
                     synchronized (turn) {
                         if (turn.cancelled) {
@@ -721,6 +895,11 @@ final class AcpChat implements Disposable, AcpSession.Client {
                         var rewindCursor = string(object(result, "_meta"), "codexAcpRewindCursorId");
                         var heading = turn.cancelled || "cancelled".equals(reason) ? "Stopped"
                                 : failure == null && sessionFailure == null ? "Done" : "Interrupted";
+                        if ("Done".equals(heading) && contextProfile != null &&
+                                contextProfile.values().get("offer").getAsBoolean()) {
+                            requestedCapability = AcpContextSettings.requestedCapability(turn.assistantTail.toString());
+                        }
+                        oneTurnContextUsed = contextProfile != null && contextProfile.oneTurn();
                         transcript.finishTurn(heading, rewindCursor);
                         if (failure != null) {
                             report(failure);
@@ -733,8 +912,28 @@ final class AcpChat implements Disposable, AcpSession.Client {
                             };
                             setBusy(false, notice);
                         }
+                        if (oneTurnContextUsed) {
+                            requestedCapability = null;
+                            reconnectContext.test(this);
+                        } else if (requestedCapability != null) {
+                            var capability = requestedCapability;
+                            requestedCapability = null;
+                            updateControls();
+                            AcpContextSettings.showOffer(project, this, capability, root, () -> reconnectContext.test(this));
+                        }
                     });
                 });
+    }
+
+    private void applyRequestedCapability() {
+        if (!isIdle()) return;
+        if (oneTurnContextUsed) {
+            reconnectContext.test(this);
+        } else if (requestedCapability != null &&
+                AcpContextSettings.showOffer(project, this, requestedCapability, root, () -> reconnectContext.test(this))) {
+            requestedCapability = null;
+            updateControls();
+        }
     }
 
     private void stopPrompt() {
@@ -754,6 +953,328 @@ final class AcpChat implements Disposable, AcpSession.Client {
                 }
             }
         });
+    }
+
+    private void requestRecordingArea() {
+        if (provider != Provider.OLLAMA) {
+            openScreenshotEditor(true);
+            return;
+        }
+        if (capturingScreenshot || screenshotEditor != null || disposed) return;
+        capturingScreenshot = true;
+        updateControls();
+        recordingTranscriptionNotice().thenAccept(notice -> onEdt(() -> {
+            boolean proceed = notice.isEmpty() || Messages.showOkCancelDialog(project, notice,
+                    "Screen Recording Audio", "Continue", "Cancel", Messages.getInformationIcon()) == Messages.OK;
+            capturingScreenshot = false;
+            updateControls();
+            if (proceed) openScreenshotEditor(true);
+        }));
+    }
+
+    private CompletableFuture<String> recordingTranscriptionNotice() {
+        return CompletableFuture.runAsync(() -> {
+            try {
+                ChatGptDictation.connect(directory);
+            } catch (IOException failure) {
+                throw new CompletionException(failure);
+            }
+        }, AppExecutorUtil.getAppExecutorService()).handle((ignored, failure) -> {
+            if (failure == null) return "";
+            if (failure.getCause() instanceof ChatGptDictation.SignInRequiredException) return VIDEO_SIGN_IN_NOTICE;
+            return "Could not check the ChatGPT sign-in. " + VIDEO_SIGN_IN_NOTICE;
+        });
+    }
+
+    private void openScreenshotEditor(boolean video) {
+        if (capturingScreenshot || screenshotEditor != null || recording != null || disposed || !prompt.isEditable()) return;
+        if (video && !AcpVideoTools.available()) {
+            withVideoTools(() -> openScreenshotEditor(true));
+            return;
+        }
+        capturingScreenshot = true;
+        updateControls();
+        CompletableFuture.supplyAsync(() -> {
+            try {
+                return AcpScreenshotEditor.capture(video);
+            } catch (java.awt.AWTException | java.io.IOException failure) {
+                throw new CompletionException(failure);
+            }
+        }, AppExecutorUtil.getAppExecutorService()).whenComplete((screens, failure) ->
+                SwingUtilities.invokeLater(() -> {
+                    if (disposed || project.isDisposed()) return;
+                    capturingScreenshot = false;
+                    updateControls();
+                    if (failure != null) {
+                        if (video) {
+                            transcript.systemMessage("Could not start screen recording. " + errorMessage(failure));
+                        } else {
+                            reportScreenshotFailure(failure.getCause() == null ? failure : failure.getCause());
+                        }
+                    } else if (prompt.isEditable()) {
+                        showScreenshotEditor(screens, video);
+                    }
+                }));
+    }
+
+    private void withVideoTools(Runnable ready) {
+        if (AcpVideoTools.available()) {
+            ready.run();
+            return;
+        }
+        if (installingVideoTools) return;
+        int megabytes = AcpVideoTools.downloadMegabytes();
+        if (megabytes == 0) {
+            transcript.systemMessage("Video tools are unavailable for this operating system or architecture.");
+            return;
+        }
+        if (Messages.showYesNoDialog(project,
+                "Download FFmpeg and FFprobe for this computer (about " + megabytes + " MB)?\n"
+                        + "Codex ACP will reuse the tools for future recordings and MP4 analysis.",
+                "Install Video Tools", "Download", "Cancel", Messages.getQuestionIcon()) != Messages.YES) return;
+        installingVideoTools = true;
+        updateControls();
+        ProgressManager.getInstance().run(new Task.Backgroundable(project, "Installing Codex ACP Video Tools", true) {
+            @Override public void run(ProgressIndicator indicator) {
+                indicator.setIndeterminate(true);
+                try {
+                    AcpVideoTools.install(indicator);
+                } catch (IOException failure) {
+                    throw new CompletionException(failure);
+                } catch (InterruptedException failure) {
+                    Thread.currentThread().interrupt();
+                    throw new com.intellij.openapi.progress.ProcessCanceledException();
+                }
+            }
+
+            @Override public void onSuccess() {
+                finishInstallation();
+                if (!disposed && !project.isDisposed()) ready.run();
+            }
+
+            @Override public void onThrowable(Throwable failure) {
+                finishInstallation();
+                if (!disposed && !project.isDisposed()) {
+                    transcript.systemMessage("Could not install video tools. " + errorMessage(failure));
+                }
+            }
+
+            @Override public void onCancel() {
+                finishInstallation();
+            }
+
+            private void finishInstallation() {
+                installingVideoTools = false;
+                if (!disposed && !project.isDisposed()) updateControls();
+            }
+        });
+    }
+
+    private void showScreenshotEditor(List<AcpScreenshotEditor.Screen> screens, boolean video) {
+        try {
+            Runnable finished = () -> {
+                screenshotEditor = null;
+                if (!disposed) SwingUtilities.invokeLater(this::focusPrompt);
+            };
+            if (video) {
+                screenshotEditor = AcpScreenshotEditor.selectRecordingArea(screens, this::startRecording, finished);
+                return;
+            }
+            screenshotEditor = AcpScreenshotEditor.open(screens, image -> {
+                if (!prompt.isEditable()) throw new IllegalStateException("The chat draft is unavailable.");
+                prompt.insertAttachments(List.of(new AcpAttachment.ImageAttachment(image)));
+            }, finished);
+        } catch (RuntimeException failure) {
+            reportScreenshotFailure(failure);
+        }
+    }
+
+    private void startRecording(Rectangle region, boolean withMicrophone) {
+        if (disposed || project.isDisposed() || recording != null) return;
+        var state = new Recording();
+        recording = state;
+        showRecordingControls(state, region);
+        updateControls();
+        CompletableFuture.supplyAsync(() -> {
+            try (var microphone = withMicrophone ? DictationRecording.openMicrophone() : null) {
+                // Allow the desktop compositor to remove the selection overlay before the first frame.
+                Thread.sleep(150);
+                state.progress.checkCanceled();
+                state.started = System.nanoTime();
+                return AcpVideo.record(region, microphone, () -> state.stop, state.progress);
+            } catch (IOException | java.awt.AWTException | InterruptedException failure) {
+                throw new CompletionException(failure);
+            }
+        }, AppExecutorUtil.getAppExecutorService()).whenComplete((file, failure) -> SwingUtilities.invokeLater(() -> {
+            closeRecordingControls(state);
+            recording = null;
+            if (disposed || project.isDisposed() || state.progress.isCanceled()) {
+                if (file != null) com.intellij.openapi.util.io.FileUtil.delete(file.toFile());
+                if (!disposed && !project.isDisposed()) updateControls();
+                return;
+            }
+            updateControls();
+            if (failure != null) {
+                String detail = errorMessage(failure);
+                if (withMicrophone && state.started == 0 && Messages.showYesNoDialog(project,
+                        detail + "\n\nRecord without a microphone?", "Record Screen",
+                        Messages.getQuestionIcon()) == Messages.YES) {
+                    startRecording(region, false);
+                } else {
+                    transcript.systemMessage("Could not record the screen. " + detail);
+                }
+            } else {
+                prompt.insertAttachments(List.of(new AcpAttachment.LocalFile(file)));
+                focusPrompt();
+                if (withMicrophone && provider == Provider.OLLAMA) {
+                    recordingTranscriptionNotice().thenAccept(notice ->
+                            onEdt(() -> transcript.systemMessage(notice)));
+                }
+            }
+        }));
+    }
+
+    private void showRecordingControls(Recording state, Rectangle region) {
+        var panel = new JPanel(new FlowLayout(FlowLayout.CENTER, 6, 4));
+        var elapsed = new JBLabel("Starting…");
+        var stop = AcpScreenshotEditor.recordingControl(true);
+        var cancel = AcpScreenshotEditor.recordingControl(false);
+        stop.addActionListener(event -> finishRecording(false));
+        cancel.addActionListener(event -> finishRecording(true));
+        panel.add(elapsed);
+        panel.add(stop);
+        panel.add(cancel);
+        bindRecordingStop(panel);
+        panel.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW)
+                .put(KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0), "cancelRecording");
+        panel.getActionMap().put("cancelRecording", new AbstractAction() {
+            @Override public void actionPerformed(ActionEvent event) {
+                finishRecording(true);
+            }
+        });
+        var size = panel.getPreferredSize();
+        var screens = Arrays.stream(GraphicsEnvironment.getLocalGraphicsEnvironment().getScreenDevices())
+                .map(java.awt.GraphicsDevice::getDefaultConfiguration).toList();
+        int right = region.x + region.width;
+        int bottom = region.y + region.height;
+        showRecordingEdge(state, screens, new Rectangle(region.x, region.y - 2, region.width, 2),
+                new Rectangle(region.x, region.y, region.width, 2));
+        showRecordingEdge(state, screens, new Rectangle(region.x, bottom, region.width, 2),
+                new Rectangle(region.x, bottom - 2, region.width, 2));
+        showRecordingEdge(state, screens, new Rectangle(region.x - 2, region.y, 2, region.height),
+                new Rectangle(region.x, region.y, 2, region.height));
+        showRecordingEdge(state, screens, new Rectangle(right, region.y, 2, region.height),
+                new Rectangle(right - 2, region.y, 2, region.height));
+        var host = screens.stream().max(java.util.Comparator.comparingLong(screen -> {
+            var overlap = screen.getBounds().intersection(region);
+            return overlap.isEmpty() ? 0 : (long) overlap.width * overlap.height;
+        })).orElseThrow();
+        Rectangle bounds = host.getBounds();
+        Rectangle visibleRegion = region.intersection(bounds);
+        int x = visibleRegion.x + (visibleRegion.width - size.width) / 2;
+        int y = bottom + 8;
+        if (y + size.height > bounds.y + bounds.height) y = region.y - size.height - 8;
+        if (y < bounds.y) y = visibleRegion.y + visibleRegion.height - size.height - 8;
+        var window = new JFrame(host);
+        window.setUndecorated(true);
+        window.setType(Window.Type.UTILITY);
+        window.setAlwaysOnTop(true);
+        window.setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
+        window.setContentPane(panel);
+        window.setBounds(Math.clamp(x, bounds.x, bounds.x + Math.max(0, bounds.width - size.width)),
+                Math.clamp(y, bounds.y, bounds.y + Math.max(0, bounds.height - size.height)), size.width, size.height);
+        state.controller = window;
+        window.setVisible(true);
+        state.timer = new Timer(250, event -> {
+            if (state.started == 0 || state.stop) return;
+            long seconds = Math.min(AcpVideo.LIMIT_SECONDS, TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - state.started));
+            String label = String.format(java.util.Locale.ROOT, "%02d:%02d", seconds / 60, seconds % 60);
+            elapsed.setText(label);
+            if (state.controller == null) stopRecording.setText("Stop recording " + label);
+        });
+        state.timer.start();
+    }
+
+    private void showRecordingEdge(Recording state, List<java.awt.GraphicsConfiguration> screens,
+                                   Rectangle outside, Rectangle inside) {
+        for (var screen : screens) {
+            var bounds = screen.getBounds();
+            var strip = bounds.intersection(outside);
+            if (strip.isEmpty()) strip = bounds.intersection(inside);
+            if (strip.isEmpty()) continue;
+            var edge = new JWindow(screen);
+            edge.setFocusableWindowState(false);
+            edge.setAlwaysOnTop(true);
+            edge.getContentPane().setBackground(new java.awt.Color(113, 54, 177));
+            edge.setBounds(strip);
+            state.outline.add(edge);
+            edge.setVisible(true);
+        }
+    }
+
+    private void finishRecording(boolean discard) {
+        var state = recording;
+        if (state == null) return;
+        state.stop = true;
+        if (discard) state.progress.cancel();
+        closeRecordingControls(state);
+        updateControls();
+    }
+
+    private void closeRecordingControls(Recording state) {
+        if (state.timer != null) state.timer.stop();
+        if (state.controller != null) state.controller.dispose();
+        state.outline.forEach(Window::dispose);
+        state.outline.clear();
+        stopRecording.setText("Stop recording");
+    }
+
+    private void bindRecordingStop(JComponent component) {
+        int menu = Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx();
+        component.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW)
+                .put(KeyStroke.getKeyStroke(KeyEvent.VK_F9, menu | InputEvent.SHIFT_DOWN_MASK), "stopRecording");
+        component.getActionMap().put("stopRecording", new AbstractAction() {
+            @Override public void actionPerformed(ActionEvent event) {
+                finishRecording(false);
+            }
+        });
+    }
+
+    private void reportScreenshotFailure(Throwable failure) {
+        LOG.debug("Could not capture the desktop", failure);
+        transcript.systemMessage("Could not capture the desktop. Check your system's screen capture permissions."
+                + (failure.getMessage() == null ? "" : " " + failure.getMessage()));
+    }
+
+    static final class ScreenshotIcon implements Icon {
+        private final boolean video;
+
+        ScreenshotIcon() { this(false); }
+
+        ScreenshotIcon(boolean video) { this.video = video; }
+
+        @Override public int getIconWidth() { return 16; }
+
+        @Override public int getIconHeight() { return 16; }
+
+        @Override public void paintIcon(Component component, Graphics graphics, int x, int y) {
+            var camera = (Graphics2D) graphics.create();
+            try {
+                camera.translate(x, y);
+                camera.setColor(component.getForeground());
+                camera.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                if (video) {
+                    camera.drawRoundRect(1, 4, 9, 9, 3, 3);
+                    camera.drawPolygon(new int[]{10, 14, 14, 10}, new int[]{7, 4, 13, 10}, 4);
+                } else {
+                    camera.drawRoundRect(1, 4, 13, 9, 3, 3);
+                    camera.drawOval(5, 6, 5, 5);
+                    camera.drawLine(5, 2, 9, 2);
+                }
+            } finally {
+                camera.dispose();
+            }
+        }
     }
 
     private void chooseAttachments() {
@@ -1217,6 +1738,14 @@ final class AcpChat implements Disposable, AcpSession.Client {
                 return;
             }
             switch (string(update, "sessionUpdate")) {
+                case "agent_message_chunk" -> {
+                    if (prompting && promptTurn != null && sessionId.equals(id)) {
+                        var tail = promptTurn.assistantTail;
+                        tail.append(string(object(update, "content"), "text"));
+                        if (tail.length() > 2048) tail.delete(0, tail.length() - 2048);
+                    }
+                    transcript.update(update);
+                }
                 case "session_info_update" -> {
                     var title = string(update, "title");
                     if (!title.isBlank()) {
@@ -1296,7 +1825,7 @@ final class AcpChat implements Disposable, AcpSession.Client {
         busy = value;
         var progress = value ? message : "";
         status.setText(progress);
-        status.setToolTipText(progress.isBlank() ? null : progress);
+        AcpTooltip.set(status, progress.isBlank() ? null : progress);
         if (!value) {
             transcript.systemMessage(message);
         }
@@ -1307,7 +1836,16 @@ final class AcpChat implements Disposable, AcpSession.Client {
     private void updateControls() {
         sendToolbar.updateActionsAsync();
         attach.setEnabled(prompt.isEditable());
+        screenshot.setEnabled(prompt.isEditable() && !capturingScreenshot && recording == null);
+        screencast.setEnabled(screenshot.isEnabled() && !installingVideoTools);
+        boolean inlineRecording = recording != null && recording.controller == null && !recording.stop;
+        stopRecording.setVisible(inlineRecording);
+        cancelVideo.setVisible(inlineRecording || videoPreparation != null);
         providerSelector.setEnabled(!busy && prompt.isEditable());
+        contextOffer.setVisible(oneTurnContextUsed || requestedCapability != null);
+        contextOffer.setEnabled(isIdle());
+        contextOffer.setText(oneTurnContextUsed ? "Restore Chat Context"
+                : requestedCapability == null ? "" : "Review Request for " + requestedCapability.label);
         status.setVisible(!status.getText().isBlank());
         updateWorkingIndicator();
         refreshSlashCommands();
@@ -1319,7 +1857,7 @@ final class AcpChat implements Disposable, AcpSession.Client {
                 selector.setVisible(selection != null && !selection.choices().isEmpty());
             }
             selector.setText(choice == null ? setting.label : choice.label());
-            selector.setToolTipText(choice == null ? setting.label : setting.label + " · " + choice.label());
+            AcpTooltip.set(selector, choice == null ? setting.label : setting.label + " · " + choice.label());
             selector.setEnabled(opened && !busy && !signInRequired && selection != null && !selection.choices().isEmpty());
         }
     }
@@ -1342,6 +1880,9 @@ final class AcpChat implements Disposable, AcpSession.Client {
 
     @Override public void dispose() {
         disposed = true;
+        if (videoPreparation != null) videoPreparation.cancel();
+        if (recording != null) finishRecording(true);
+        if (screenshotEditor != null) screenshotEditor.close();
         approvals.close();
         transcript.close();
         var active = connection;

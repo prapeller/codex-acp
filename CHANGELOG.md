@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.0.3
+
+### Provider context and permissions
+
+Configure separate global profiles for OpenAI and Ollama. Choose project instructions, tools, MCP access, and per-mode instructions for apply_patch, shell confirmation, and web search confirmation. Allow MCP by server or individual tool. Grant a requested capability from the composer for the next turn. Set the context window, automatic compaction threshold, and input-token warning separately. Apply changes to reconnect the matching idle chat while preserving history and the draft.
+
+### Model request journal
+
+Opt in to recording outgoing requests and incoming responses, including background calls and context compaction. Inspect request purpose, status, model, input, output, cached input, and estimated token cost. View totals and reasoning tokens when reported. Browse paginated bodies, raw formatting, field and context sizes, and tool schemas. Open the latest request as JSON or compare applied and edited context against the same capture without sending another request.
+
+### Screen recording and video analysis
+
+Record a screen region for up to five minutes with optional microphone audio, then attach the MP4 or save it to disk. OpenAI and Ollama can analyze timestamped frames with image-capable models. Audio transcription uses the existing ChatGPT sign-in, and sent messages show clickable frames and the transcript. The plugin offers to install FFmpeg and FFprobe on first use and supports bundling them for offline installation.
+
+### Screenshots and annotations
+
+Capture and crop a screen region from the composer. Add arrows, shapes, or text, or pixelate part of the image. Attach the result, copy it to the clipboard, or save it as PNG.
+
+### Settings and effective configuration
+
+Open the gear beside Open in Codex CLI to reach ACP, Codex, Context, and Requests. Choose the settings language from the title bar and maximize, restore, or close the window. It stays above the IDE when you click elsewhere. Browse effective Codex configuration, setting origins, feature flags, managed requirements, and session overrides. Open source files and edit supported values in user config. Higher-priority settings can override user config.
+
+### Chat controls and history
+
+Use the chat toolbar for provider, model, reasoning, permissions, collaboration mode, and speed where supported. Switching providers in an existing chat forks the conversation. Control model-generated chat titles and next-message suggestions independently. With title generation disabled, the first message supplies the title. Archive, restore, or delete conversations from the history list. Long messages wrap in the transcript, sending scrolls to the latest turn, and controls and status indicators have updated tooltips.
+
+### Provider diagnostics and recording retention
+
+For Ollama, inspect the proxy JSON and compare the selected model with the one Codex requested. Recording starts when applied and stays in memory. For OpenAI, Apply reconnects the current idle chat. Temporary trace files can include the outgoing request, prepared prompt, and WebSocket warmup context when captured. Closing the connection removes its temporary files. Recording is off by default, starts with an empty journal, and shows up to 100 requests per connection subject to capture limits. Captured bodies can contain instructions, conversation history, files, attachments, and tool data.
+
 ## 0.0.2
 
 ### Added

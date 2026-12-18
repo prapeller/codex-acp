@@ -25,6 +25,7 @@ import com.intellij.openapi.ui.Messages;
 import com.intellij.openapi.util.Disposer;
 import com.intellij.ui.DocumentAdapter;
 import com.intellij.ui.JBColor;
+import com.intellij.ui.ColorUtil;
 import com.intellij.ui.components.JBCheckBox;
 import com.intellij.ui.components.JBLabel;
 import com.intellij.ui.components.JBScrollPane;
@@ -271,7 +272,7 @@ final class CodexHistoryDialog extends DialogWrapper {
             for (var root : group.roots()) {
                 var path = new JBLabel(summary(root.toString(), 100));
                 path.setFont(JBUI.Fonts.smallFont());
-                path.setToolTipText(root.toString());
+                AcpTooltip.set(path, root.toString());
                 path.addMouseListener(clicks);
                 details.add(path);
             }
@@ -476,7 +477,7 @@ final class CodexHistoryDialog extends DialogWrapper {
         var title = new JBLabel();
         title.putClientProperty("html.disable", true);
         title.setText((item.depth() == 0 ? "" : "└  ") + summary(session.title(), 75));
-        title.setToolTipText("Session " + session.title());
+        AcpTooltip.set(title, "Session " + session.title());
         var provider = switch (session.modelProvider()) {
             case "", "openai" -> "Codex";
             case "ollama" -> "Ollama";
@@ -495,7 +496,7 @@ final class CodexHistoryDialog extends DialogWrapper {
         var info = new JBLabel();
         info.putClientProperty("html.disable", true);
         info.setText(metadata);
-        info.setToolTipText("Directory " + directory);
+        AcpTooltip.set(info, "Directory " + directory);
         if (item.depth() != 0) {
             title.setFont(JBUI.Fonts.smallFont());
             info.setFont(JBUI.Fonts.smallFont());
@@ -512,6 +513,13 @@ final class CodexHistoryDialog extends DialogWrapper {
         int depth = Math.min(item.depth(), 10) + (group.isSelected() ? 1 : 0);
         row.setBorder(JBUI.Borders.empty(5, 6 + 17 * depth, 5, 6));
         row.add(details, BorderLayout.CENTER);
+        var actions = new JPanel(new FlowLayout(FlowLayout.TRAILING, JBUI.scale(3), 0));
+        actions.setOpaque(false);
+        boolean enabled = item.matchesFilter() && !busy;
+        actions.add(iconButton(session.archived() ? AllIcons.Actions.Rollback : AllIcons.FileTypes.Archive,
+                session.archived() ? "Restore" : "Archive", enabled, () -> archive(session)));
+        actions.add(iconButton(AllIcons.Actions.GC, "Delete", enabled, () -> delete(session)));
+        row.add(actions, BorderLayout.EAST);
         row.setMaximumSize(new Dimension(Integer.MAX_VALUE, row.getPreferredSize().height));
         var selection = new RowSelection(session.id(), false);
         Runnable activate = item.matchesFilter() ? () -> open(session) : null;
@@ -520,6 +528,12 @@ final class CodexHistoryDialog extends DialogWrapper {
         details.addMouseListener(clicks);
         title.addMouseListener(clicks);
         info.addMouseListener(clicks);
+        var hover = new MouseAdapter() {
+            @Override public void mouseEntered(MouseEvent event) { clicks.mouseEntered(event); }
+            @Override public void mouseExited(MouseEvent event) { clicks.mouseExited(event); }
+        };
+        actions.addMouseListener(hover);
+        for (var button : actions.getComponents()) button.addMouseListener(hover);
         if (dragSources != null && item.matchesFilter()) {
             installDragSource(session, displayedProject, row, details, title, info);
         }
@@ -628,6 +642,23 @@ final class CodexHistoryDialog extends DialogWrapper {
 
     private MouseAdapter rowClicks(JPanel row, RowSelection selection, Runnable activate, Supplier<JPopupMenu> contextMenu) {
         return new MouseAdapter() {
+            @Override
+            public void mouseEntered(MouseEvent event) {
+                if (row == selectedRow) return;
+                row.setBackground(ColorUtil.mix(rows.getBackground(), ROW_SELECTION, 0.5));
+                row.setOpaque(true);
+                row.repaint();
+            }
+
+            @Override
+            public void mouseExited(MouseEvent event) {
+                if (row == selectedRow) return;
+                var point = SwingUtilities.convertPoint(event.getComponent(), event.getPoint(), row);
+                if (row.contains(point) && row.getVisibleRect().contains(point)) return;
+                row.setOpaque(false);
+                row.repaint();
+            }
+
             @Override
             public void mousePressed(MouseEvent event) {
                 showContextMenu(event);
@@ -951,7 +982,7 @@ final class CodexHistoryDialog extends DialogWrapper {
 
     private void showStatus(String message) {
         status.setText(message);
-        status.setToolTipText(message);
+        AcpTooltip.set(status, message);
         status.setVisible(!message.isBlank());
     }
 

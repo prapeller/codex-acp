@@ -329,7 +329,7 @@ final class AcpApproval {
         for (var choice : choices) {
             boolean approve = choice.approve();
             var button = approve ? primaryButton(choice.label()) : new JButton(choice.label());
-            button.setToolTipText(choice.label());
+            AcpTooltip.set(button, choice.label());
             if (approve && fileEdit) {
                 button.setEnabled(false);
                 approveButtons.add(button);
@@ -520,7 +520,7 @@ final class AcpApproval {
                     var label = wrappedText(question);
                     var description = string(field, "description");
                     if (!description.isBlank()) {
-                        label.setToolTipText(description);
+                        AcpTooltip.set(label, description);
                     }
                     var input = formInput(field);
                     input.component().getAccessibleContext().setAccessibleName(question);

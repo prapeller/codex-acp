@@ -3,6 +3,8 @@ package io.github.prapeller.codexacp;
 import com.intellij.icons.AllIcons;
 import com.intellij.openapi.fileTypes.FileTypeManager;
 import com.intellij.openapi.project.Project;
+import com.intellij.openapi.ui.Messages;
+import com.intellij.util.concurrency.AppExecutorUtil;
 import com.intellij.ui.JBColor;
 import com.intellij.util.IconUtil;
 import com.intellij.util.ui.JBUI;
@@ -10,16 +12,27 @@ import com.intellij.util.ui.JBUI;
 import javax.swing.BorderFactory;
 import javax.swing.Icon;
 import javax.swing.JButton;
+import javax.swing.JFileChooser;
+import javax.swing.JMenuItem;
+import javax.swing.JPopupMenu;
+import javax.swing.SwingUtilities;
 import javax.swing.JTextPane;
 import javax.swing.plaf.basic.BasicButtonUI;
+import javax.swing.text.AbstractDocument;
 import javax.swing.text.BadLocationException;
-import javax.swing.text.DefaultStyledDocument;
+import javax.swing.text.ParagraphView;
 import javax.swing.text.SimpleAttributeSet;
 import javax.swing.text.StyleConstants;
+import javax.swing.text.StyledEditorKit;
+import javax.swing.text.View;
+import javax.swing.text.ViewFactory;
 import java.awt.Cursor;
 import java.awt.Dimension;
 import java.awt.Graphics;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -29,7 +42,7 @@ class AcpMessagePane extends JTextPane {
     private final String placeholder;
 
     AcpMessagePane(Project project, Path directory, String placeholder) {
-        super(new DefaultStyledDocument());
+        setEditorKit(new WrappingEditorKit());
         this.project = project;
         this.directory = directory;
         this.placeholder = placeholder;
@@ -113,6 +126,13 @@ class AcpMessagePane extends JTextPane {
         }
     }
 
+    int preferredHeightAtWidth(int width) {
+        var insets = getInsets();
+        var root = getUI().getRootView(this);
+        root.setSize(Math.max(1, width - insets.left - insets.right), Integer.MAX_VALUE);
+        return (int) Math.ceil(root.getPreferredSpan(View.Y_AXIS)) + insets.top + insets.bottom;
+    }
+
     @Override public boolean getScrollableTracksViewportWidth() {
         return true;
     }
@@ -140,20 +160,38 @@ class AcpMessagePane extends JTextPane {
         return new AttachmentButton(project, directory, attachment, JBUI.scale(16));
     }
 
+    private static final class WrappingEditorKit extends StyledEditorKit {
+        private final ViewFactory factory = element -> {
+            if (AbstractDocument.ParagraphElementName.equals(element.getName())) {
+                return new ParagraphView(element) {
+                    @Override public float getMinimumSpan(int axis) {
+                        return axis == View.X_AXIS ? 0 : super.getMinimumSpan(axis);
+                    }
+                };
+            }
+            return super.getViewFactory().create(element);
+        };
+
+        @Override public ViewFactory getViewFactory() {
+            return factory;
+        }
+    }
+
     private static final class AttachmentButton extends JButton {
         private final AcpAttachment attachment;
 
         AttachmentButton(Project project, Path directory, AcpAttachment attachment, int maxHeight) {
             this.attachment = attachment;
             setUI(new BasicButtonUI());
-            var icon = icon(attachment);
-            boolean image = icon == AllIcons.FileTypes.Image;
+            boolean video = attachment instanceof AcpAttachment.LocalFile && AcpVideo.isMp4(attachment.name());
+            Icon icon = video ? new AcpChat.ScreenshotIcon(true) : icon(attachment);
+            boolean labeled = video || icon == AllIcons.FileTypes.Image;
             if (icon.getIconHeight() > maxHeight) {
                 icon = IconUtil.scale(icon, this, (float) maxHeight / icon.getIconHeight());
             }
             setIcon(icon);
             setMargin(JBUI.emptyInsets());
-            if (image) {
+            if (labeled) {
                 var outline = JBColor.namedColor("Component.borderColor", new JBColor(0xa9b8cb, 0x626e80));
                 var frame = BorderFactory.createCompoundBorder(
                         BorderFactory.createLineBorder(outline, JBUI.scale(1), true), JBUI.Borders.empty(1, 4));
@@ -163,29 +201,62 @@ class AcpMessagePane extends JTextPane {
             }
             var insets = getInsets();
             var size = new Dimension(icon.getIconWidth() + insets.left + insets.right, icon.getIconHeight());
-            if (image) {
+            if (labeled) {
                 var name = attachment.name();
                 setFont(JBUI.Fonts.smallFont());
                 putClientProperty("html.disable", true);
                 setIconTextGap(JBUI.scale(4));
                 setText(name);
                 var metrics = getFontMetrics(getFont());
-                size.width += getIconTextGap() + Math.min(metrics.stringWidth(name), metrics.stringWidth("Image 000.png"));
+                int limit = video ? JBUI.scale(340) : metrics.stringWidth("Image 000.png");
+                size.width += getIconTextGap() + Math.min(metrics.stringWidth(name), limit);
                 size.height = Math.max(size.height, metrics.getHeight());
             }
             size.height += insets.top + insets.bottom;
             setMinimumSize(size);
             setPreferredSize(size);
             setMaximumSize(size);
-            int baseline = image ? getBaseline(size.width, size.height) : -1;
+            int baseline = labeled ? getBaseline(size.width, size.height) : -1;
             setAlignmentY(baseline < 0 ? 1.0f : (float) baseline / size.height);
             setContentAreaFilled(false);
-            setBorderPainted(image);
+            setBorderPainted(labeled);
             setRequestFocusEnabled(false);
             setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
             setToolTipText(attachment.name());
             getAccessibleContext().setAccessibleName("Open " + attachment.name());
             addActionListener(event -> attachment.open(project, directory));
+            if (attachment instanceof AcpAttachment.LocalFile file && AcpVideo.isMp4(file.name())) {
+                setToolTipText(file.name() + " · For Codex video analysis, audio is transcribed by ChatGPT on Send.");
+                var menu = new JPopupMenu();
+                var save = new JMenuItem("Save MP4 As…");
+                save.addActionListener(event -> saveVideo(file.path(), project));
+                menu.add(save);
+                setComponentPopupMenu(menu);
+            }
+        }
+
+        private void saveVideo(Path source, Project project) {
+            var chooser = new JFileChooser();
+            chooser.setDialogTitle("Save MP4");
+            chooser.setSelectedFile(source.getFileName().toFile());
+            if (chooser.showSaveDialog(this) != JFileChooser.APPROVE_OPTION) return;
+            Path selected = chooser.getSelectedFile().toPath();
+            Path destination = AcpVideo.isMp4(selected.toString()) ? selected
+                    : selected.resolveSibling(selected.getFileName() + ".mp4");
+            if (source.toAbsolutePath().normalize().equals(destination.toAbsolutePath().normalize())) return;
+            boolean replace = Files.exists(destination);
+            if (replace && Messages.showYesNoDialog(project, "Replace " + destination.getFileName() + "?",
+                    "Save MP4", Messages.getWarningIcon()) != Messages.YES) return;
+            AppExecutorUtil.getAppExecutorService().execute(() -> {
+                try {
+                    if (replace) Files.copy(source, destination, StandardCopyOption.REPLACE_EXISTING);
+                    else Files.copy(source, destination);
+                } catch (IOException failure) {
+                    SwingUtilities.invokeLater(() -> {
+                        if (!project.isDisposed()) Messages.showErrorDialog(project, failure.getMessage(), "Save MP4");
+                    });
+                }
+            });
         }
     }
 

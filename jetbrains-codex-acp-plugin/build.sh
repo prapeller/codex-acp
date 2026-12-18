@@ -26,6 +26,32 @@ name=jetbrains-codex-acp-plugin
 classes="$stage/classes"
 distribution="$stage/distribution"
 mkdir -p -- "$classes/META-INF" "$classes/codex-runtime" "$distribution/$name/lib"
+media_dir="${CODEX_ACP_MEDIA_DIR:-}"
+if [[ -n $media_dir ]]; then
+  if [[ ! -d $media_dir ]]; then
+    printf 'Video tool bundle directory does not exist: %s\n' "$media_dir" >&2
+    exit 1
+  fi
+  for platform in "$media_dir"/*; do
+    [[ -d $platform ]] || continue
+    case "${platform##*/}" in
+      windows-x64|windows-arm64) suffix=.exe ;;
+      linux-x64|linux-arm64|macos-x64|macos-arm64) suffix= ;;
+      *) continue ;;
+    esac
+    if [[ ! -f $platform/ffmpeg$suffix || ! -f $platform/ffprobe$suffix || ! -f $platform/LICENSE ]]; then
+      printf 'Incomplete video bundle in %s (need ffmpeg, ffprobe and LICENSE)\n' "$platform" >&2
+      exit 1
+    fi
+    media="$distribution/$name/media/${platform##*/}"
+    mkdir -p -- "$media"
+    cp -- "$platform/ffmpeg$suffix" "$platform/ffprobe$suffix" "$platform/LICENSE" "$media/"
+    if [[ -f $platform/SOURCE ]]; then
+      cp -- "$platform/SOURCE" "$media/"
+    fi
+    chmod +x -- "$media/ffmpeg$suffix" "$media/ffprobe$suffix"
+  done
+fi
 classpath="$ide/lib/*:$ide/lib/modules/*:$ide/plugins/terminal/lib/*:$ide/plugins/terminal/lib/modules/*"
 
 "$javac" --release 21 -encoding UTF-8 -proc:none -classpath "$classpath" -d "$classes" "$sources"/*.java

@@ -178,7 +178,7 @@ final class CodexDictation implements Disposable {
 
     private void updateButtonLabel() {
         var label = state == State.IDLE ? state.label + " (" + selectedLanguage().name() + ")" : state.label;
-        button.setToolTipText(state == State.IDLE
+        AcpTooltip.set(button, state == State.IDLE
                 ? label + " · Sends the recording to ChatGPT · Right-click to change language" : label);
         button.getAccessibleContext().setAccessibleName(label);
     }

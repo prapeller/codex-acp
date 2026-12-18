@@ -25,6 +25,8 @@ import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
 
 final class ChatGptDictation {
+    static final String VIDEO_AUDIO_HINT = "ChatGPT transcribes microphone audio on Send. "
+            + "Sign in to Codex with ChatGPT to use transcription.";
     private static final URI ENDPOINT = URI.create("https://chatgpt.com/backend-api/transcribe");
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(45);
     private static final Pattern BEARER = Pattern.compile("[A-Za-z0-9._~+/-]+=*");
@@ -37,6 +39,12 @@ final class ChatGptDictation {
 
     private ChatGptDictation(String token) {
         this.token = token;
+    }
+
+    static final class SignInRequiredException extends IOException {
+        SignInRequiredException() {
+            super("Sign in to Codex with ChatGPT to use cloud dictation.");
+        }
     }
 
     static ChatGptDictation connect(Path projectDir) throws IOException {
@@ -52,7 +60,7 @@ final class ChatGptDictation {
         var method = string(auth, "authMethod");
         var token = string(auth, "authToken");
         if ((!method.equals("chatgpt") && !method.equals("chatgptAuthTokens")) || !BEARER.matcher(token).matches()) {
-            throw new IOException("Sign in to Codex with ChatGPT to use cloud dictation.");
+            throw new SignInRequiredException();
         }
         return new ChatGptDictation(token);
     }
@@ -80,7 +88,7 @@ final class ChatGptDictation {
                 .header("Authorization", "Bearer " + token)
                 .header("Content-Type", "multipart/form-data; boundary=" + boundary)
                 .header("Accept", "application/json")
-                .header("User-Agent", "codex-acp-jetbrains/0.0.2")
+                .header("User-Agent", "codex-acp-jetbrains/0.0.3")
                 .POST(HttpRequest.BodyPublishers.ofByteArray(body.toByteArray()))
                 .build();
         var response = send(request, indicator);

@@ -1,20 +1,728 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { createReadStream, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { readFile, readdir, stat } from 'node:fs/promises';
 import { createServer, request as requestHttp } from 'node:http';
 import { request as requestHttps } from 'node:https';
 import { createRequire, registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { json as readJson } from 'node:stream/consumers';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { constants as zlibConstants, zstdDecompress } from 'node:zlib';
 
 const launcherPath = fileURLToPath(import.meta.url);
 const ollamaRoutingKey = 'codex-acp.ollamaRouting';
+const jetBrainsSettingsKey = 'codex-acp.jetbrainsSettings';
+const maxRecordedRequestBytes = 32 * 1024 * 1024;
+const maxRecordedResponseBytes = 4 * 1024 * 1024;
+const maxRecordedRequests = 100;
+const decompressTraceShard = promisify(zstdDecompress);
+const contextProfile = process.env.CODEX_ACP_JETBRAINS_CONTEXT
+  ? JSON.parse(process.env.CODEX_ACP_JETBRAINS_CONTEXT) : null;
+
+function tokenLimit(value) {
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+function modelContextLength(details) {
+  const info = details?.model_info ?? {};
+  const architecture = info['general.architecture'];
+  return tokenLimit(info[architecture + '.context_length']) ??
+    tokenLimit(info.context_length) ??
+    tokenLimit(details?.details?.context_length) ??
+    tokenLimit(details?.context_length) ??
+    Object.entries(info).find(([key, value]) => key.endsWith('.context_length') && tokenLimit(value))?.[1] ??
+    null;
+}
+
+function selectedMcpTools(profile) {
+  const servers = new Map();
+  for (const entry of profile?.mcp ?? []) {
+    const [server, tool] = entry.split('/');
+    if (!server) continue;
+    if (!tool) {
+      servers.set(server, null);
+    } else if (servers.get(server) !== null) {
+      if (!servers.has(server)) servers.set(server, new Set());
+      servers.get(server).add(tool);
+    }
+  }
+  return servers;
+}
+
+function capabilityOffer(profile) {
+  if (!profile.offer) return '';
+  const capabilities = [
+    !profile.commands && 'Shell commands',
+    !profile.patch && 'File edits with apply_patch',
+    !profile.images && 'Read workspace images',
+    !(profile.webSearch ?? profile.plugins) && 'Web search',
+    !profile.plugins && 'Plugins',
+    'MCP'
+  ].filter(Boolean);
+  return 'If a capability is necessary for the request and is unavailable, explain why. ' +
+    'Then add a separate line “Request access: CAPABILITY” with CAPABILITY replaced by one of ' +
+    capabilities.join(', ') + '.';
+}
+
+const permissionModes = {
+  'read-only': 'Read-only (read-only sandbox)',
+  'workspace-write': 'Workspace access (workspace-write sandbox with user review)',
+  'agent': 'Auto review (workspace-write sandbox with automatic review)',
+  'agent-full-access': 'Full access (danger-full-access sandbox)',
+};
+
+function actionInstructions(profile) {
+  const rules = [];
+  for (const [mode, label] of Object.entries(permissionModes)) {
+    const instructions = [];
+    if (profile.patch && profile[mode + '.patchOnlyEdits']) {
+      instructions.push('Use apply_patch to edit text files. Make one apply_patch call per file.');
+    }
+    if (profile.commands && profile[mode + '.approveShell']) {
+      instructions.push('Ask the user for confirmation before running any shell command.');
+    }
+    if ((profile.webSearch ?? profile.plugins) && profile[mode + '.approveWebSearch']) {
+      instructions.push('Show the planned search query in chat and wait for approval before each web search.');
+    }
+    if (instructions.length) rules.push('- ' + label + ': ' + instructions.join(' '));
+  }
+  return rules.length ? '# Tool-use instructions\nApply only the rules for the current permission mode. ' +
+    'If that mode is absent, no extra rules apply.\n' + rules.join('\n') : '';
+}
+
+function profileInstructions(profile) {
+  return [
+    profile.custom,
+    profile.patch && 'Invoke apply_patch directly as a dedicated tool so the IDE can display the diff. Never invoke apply_patch through a shell command. If the dedicated tool is unavailable, report that it is unavailable before attempting the edit.',
+    actionInstructions(profile),
+    capabilityOffer(profile),
+  ]
+    .filter((value) => typeof value === 'string' && value.trim());
+}
+
+function configureSessionContext(config, effective, ollama) {
+  if (!contextProfile) return config;
+  const profile = contextProfile;
+  const features = { ...config.features };
+  if (!profile.plugins) Object.assign(features, { apps: false, plugins: false });
+  if (!profile.commands) Object.assign(features, { shell_tool: false, unified_exec: false });
+  if (!profile.commands || !profile.patch) {
+    Object.assign(features, { code_mode: false, code_mode_only: false, code_mode_host: false });
+  }
+  features.apply_patch_freeform = Boolean(profile.patch);
+  if (!profile.images) features.view_image = false;
+  const allowedMcp = selectedMcpTools(profile);
+  const configuredMcp = { ...effective.mcp_servers, ...config.mcp_servers };
+  const mcpServers = Object.fromEntries(Object.entries(configuredMcp).map(([name, server]) => {
+    if (!allowedMcp.has(name)) return [name, { enabled: false }];
+    const tools = allowedMcp.get(name);
+    if (tools === null) return [name, { ...(config.mcp_servers?.[name] ?? {}) }];
+    const configured = Array.isArray(server.enabled_tools) ? server.enabled_tools : [...tools];
+    return [name, { ...(config.mcp_servers?.[name] ?? {}), enabled_tools: configured.filter((tool) => tools.has(tool)) }];
+  }));
+  const result = {
+    ...config,
+    features,
+    mcp_servers: mcpServers,
+    ...(!workspaceEnabled(profile) && !profile.project ? { project_doc_max_bytes: 0 } : {}),
+    ...(!(profile.webSearch ?? profile.plugins) ? { web_search: 'disabled' } : {}),
+  };
+  if (!ollama && tokenLimit(profile.window)) result.model_context_window = profile.window;
+  if (tokenLimit(profile.compactAt)) result.model_auto_compact_token_limit = profile.compactAt;
+  if (!ollama) {
+    const instructions = [config.developer_instructions ?? effective.developer_instructions,
+      ...profileInstructions(profile)]
+      .filter((value) => typeof value === 'string' && value.trim());
+    if (instructions.length) result.developer_instructions = instructions.join('\n\n');
+  }
+  return result;
+}
+
+function instructionSection(text) {
+  const prefix = text.trimStart();
+  if (prefix.startsWith('<skills_instructions>')) return 'skills';
+  if (/^(?:# AGENTS\.md instructions|<agents_md[>\s]|<user_instructions[>\s])/.test(prefix)) return 'project';
+  if (/^<(?:environment_context|permissions instructions)[>\s]/.test(prefix)) return 'environment';
+  if (/^<(?:multi_agent(?:_role|_mode|_usage_hint)?|collaboration_mode)[>\s]/.test(prefix)) return 'collaboration';
+  if (/^<(?:plugins_instructions|apps_instructions)[>\s]/.test(prefix)) return 'plugins';
+  if (prefix.startsWith('<context ref=') || /\n<context ref=/.test(text)) return 'attachments';
+  if (/^<(?:conversation_summary|summary)[>\s]/.test(prefix)) return 'summaries';
+  return null;
+}
+
+function isMcpToolAllowed(name, servers) {
+  for (const [server, tools] of servers) {
+    const prefix = 'mcp__' + server + '__';
+    if (name.startsWith(prefix) && (tools === null || tools.has(name.slice(prefix.length)))) return true;
+  }
+  return false;
+}
+
+const workspaceToolGroups = new Map([
+  ['exec_command', 'commands'], ['write_stdin', 'commands'], ['shell', 'commands'], ['shell_command', 'commands'],
+  ['apply_patch', 'patch'], ['view_image', 'images']
+]);
+
+function workspaceEnabled(profile) {
+  return profile.commands || profile.patch || profile.images;
+}
+
+const baseInstructionGroups = {
+  style: new Set(['personality', 'writing style', 'intermediate commentary', 'final answer', 'writing for others']),
+  skills: new Set(['using skills', 'when to use a skill', 'how to use skills']),
+  plugins: new Set(['plugins and apps', 'decision boundary']),
+};
+
+function filterBaseInstructions(instructions, profile) {
+  if (typeof instructions !== 'string') return instructions;
+  return instructions.split(/(?=^#{1,4} )/m).filter((part) => {
+    const heading = /^#{1,4} (.+)/.exec(part)?.[1]?.trim().toLowerCase();
+    return !heading || Object.entries(baseInstructionGroups).every(([key, headings]) =>
+      profile[key] || !headings.has(heading));
+  }).join('').trim();
+}
+
+function selectContextTools(tools, profile, ollama) {
+  const servers = selectedMcpTools(profile);
+  return tools.flatMap((tool) => {
+    if (tool?.type === 'namespace' && Array.isArray(tool.tools)) {
+      const name = tool.name ?? tool.namespace ?? '';
+      const members = name.startsWith('mcp__')
+        ? tool.tools.filter((member) => isMcpToolAllowed(name.replace(/__$/, '') + '__' + (member?.name ?? ''), servers))
+        : selectContextTools(tool.tools, profile, ollama);
+      return members.length ? [{ ...tool, tools: members }] : [];
+    }
+    const name = tool?.name ?? tool?.function?.name ?? '';
+    if (name.startsWith('mcp__')) return isMcpToolAllowed(name, servers) ? [tool] : [];
+    if (workspaceToolGroups.has(name)) return profile[workspaceToolGroups.get(name)] ? [tool] : [];
+    const type = tool?.type === 'function' ? name : tool?.type ?? name;
+    if (/^web_search(?:_preview)?$/.test(type)) return (profile.webSearch ?? profile.plugins) ? [tool] : [];
+    if (ollama || /^(?:image_generation|computer_use(?:_preview)?)$/.test(type)) return profile.plugins ? [tool] : [];
+    return [tool];
+  });
+}
+
+function applyOllamaContext(request, profile) {
+  if (!profile) return;
+  const auxiliary = promptPurpose(request) !== null;
+  if (Array.isArray(request.tools)) {
+    const tools = request.tools;
+    request.tools = auxiliary ? [] : selectContextTools(tools, profile, true);
+    if (tools.length !== request.tools.length || tools.some((tool, index) => request.tools[index] !== tool)) {
+      if (request.tool_choice !== 'none') delete request.tool_choice;
+      if (!request.tools.length) delete request.parallel_tool_calls;
+    }
+  }
+  if (!profile.base || auxiliary) {
+    delete request.instructions;
+    delete request.base_instructions;
+  } else {
+    for (const field of ['instructions', 'base_instructions']) {
+      if (typeof request[field] === 'string') request[field] = filterBaseInstructions(request[field], profile);
+    }
+  }
+  const toolInstructions = auxiliary ? '' : actionInstructions(profile);
+  if (!auxiliary) {
+    const instructions = [profile.custom?.trim(), toolInstructions].filter(Boolean);
+    if (instructions.length) request.instructions = [request.instructions, ...instructions].filter(Boolean).join('\n\n');
+  }
+  if (!Array.isArray(request.input)) return;
+  const isUserContent = (text) => {
+    if (typeof text !== 'string') return true;
+    const section = instructionSection(text);
+    return !section || section === 'attachments';
+  };
+  const latestUser = request.input.findLastIndex((item) => item?.role === 'user' &&
+    (typeof item.content === 'string' ? isUserContent(item.content) :
+      Array.isArray(item.content) && item.content.some((part) => part && isUserContent(part.text))));
+  const hasTools = request.tools?.length > 0;
+  const workspace = workspaceEnabled(profile);
+  const needsPermissions = workspace || Boolean(toolInstructions);
+  request.input = request.input.flatMap((item, index) => {
+    if (!item || typeof item !== 'object') return [];
+    const role = item.role;
+    if (!role) {
+      const isToolItem = /(?:_call(?:_output)?|tool_result)$/.test(item.type ?? '');
+      const currentToolItem = index > latestUser && hasTools;
+      if (profile.history && profile.summaries && (item.type === 'compaction' || item.type === 'compaction_summary')) return [item];
+      return isToolItem && (currentToolItem || profile.history && profile.toolResults) ? [item] : [];
+    }
+    if (role === 'assistant') return profile.history || index > latestUser ? [item] : [];
+    if (!Array.isArray(item.content) && typeof item.content !== 'string') return [];
+    const parts = typeof item.content === 'string' ? [{ type: 'input_text', text: item.content }] : item.content;
+    const content = parts.filter((part) => {
+      if (!part || typeof part !== 'object') return false;
+      if (typeof part.text !== 'string') return role === 'user' && profile.attachments &&
+        (profile.history || index === latestUser);
+      const section = instructionSection(part.text);
+      if (section === 'attachments') return profile.attachments && (profile.history || index === latestUser);
+      if (section === 'summaries') return profile.history && profile.summaries;
+      if (index === latestUser) return true;
+      if (auxiliary && role !== 'user') return false;
+      if (section) return profile[section] || (section === 'project' && workspace) ||
+        (section === 'environment' && needsPermissions);
+      if (role === 'user') return profile.history;
+      return profile.other;
+    });
+    if (!content.length) return [];
+    return [{ ...item, content: typeof item.content === 'string' ? content[0].text : content }];
+  });
+  const offer = auxiliary ? '' : capabilityOffer(profile);
+  if (offer) request.input.unshift({ type: 'message', role: 'developer', content: [{ type: 'input_text', text: offer }] });
+}
+
+function visibleHeaders(headers) {
+  if (!headers) return null;
+  return Object.fromEntries(Object.entries(headers).map(([name, value]) =>
+    [name, /authorization|cookie|credential|secret|signature|token|key|password/i.test(name) ? '[redacted]' : value]));
+}
+
+function visibleUrl(target) {
+  const url = new URL(target);
+  url.username = '';
+  url.password = '';
+  for (const name of new Set(url.searchParams.keys())) {
+    if (/auth|credential|secret|signature|token|key|password/i.test(name)) url.searchParams.set(name, '[redacted]');
+  }
+  return url.href;
+}
+
+function projectRecordedContext(source, applied, profile) {
+  const current = profileInstructions(applied).join('\n\n');
+  const next = profileInstructions(profile).join('\n\n');
+  const replaceInstructions = (text) => {
+    if (typeof text !== 'string' || !current) return text;
+    if (text === current) return next;
+    const suffix = '\n\n' + current;
+    if (text.endsWith(suffix)) return [text.slice(0, -suffix.length), next].filter(Boolean).join('\n\n');
+    return text;
+  };
+  const keepPart = (text) => {
+    if (typeof text !== 'string') return true;
+    const section = instructionSection(text);
+    if (section === 'project') return profile.project || workspaceEnabled(profile);
+    if (section === 'plugins') return profile.plugins;
+    return true;
+  };
+  const request = { ...source };
+  if (Array.isArray(request.tools)) request.tools = selectContextTools(request.tools, profile, false);
+  if (typeof request.instructions === 'string') request.instructions = replaceInstructions(request.instructions);
+  if (typeof request.base_instructions === 'string') {
+    request.base_instructions = replaceInstructions(request.base_instructions);
+  } else if (typeof request.base_instructions?.text === 'string') {
+    request.base_instructions = { ...request.base_instructions, text: replaceInstructions(request.base_instructions.text) };
+  }
+  if (Array.isArray(request.input)) request.input = request.input.flatMap((item) => {
+    if (item?.role !== 'developer' && item?.role !== 'system' && item?.role !== 'user') return [item];
+    const edit = item.role === 'developer' ? replaceInstructions : (text) => text;
+    if (typeof item.content === 'string') {
+      if (!keepPart(item.content)) return [];
+      const content = edit(item.content);
+      return content ? [{ ...item, content }] : [];
+    }
+    if (!Array.isArray(item.content)) return [item];
+    const content = item.content.filter((part) => keepPart(part?.text)).flatMap((part) => {
+      if (typeof part?.text !== 'string') return [part];
+      const text = edit(part.text);
+      return text === part.text ? [part] : text ? [{ ...part, text }] : [];
+    });
+    return content.length ? [{ ...item, content }] : [];
+  });
+  return request;
+}
+
+function contextDiff({ body, preparedPrompt }, applied, draft, source) {
+  const recorded = preparedPrompt ?? body?.request ?? body;
+  const render = (profile) => {
+    let request = null;
+    if (source) {
+      request = JSON.parse(source);
+      applyOllamaContext(request, profile);
+      prepareOllamaPatchRequest(request);
+    } else if (recorded) {
+      request = projectRecordedContext(recorded, applied, profile);
+    }
+    const options = Object.keys(draft).filter((key) => profile[key] === true);
+    return JSON.stringify({
+      enabledOptions: options,
+      developerInstructions: profileInstructions(profile).flatMap((part) => part.split('\n')),
+      allowedMcp: profile.mcp ?? [],
+      [preparedPrompt ? 'preparedPrompt' : 'body']: request,
+    }, null, 2);
+  };
+  return { before: render(applied), after: render(draft) };
+}
+
+function createJetBrainsSettings() {
+  const enabled = (name) => process.env[name]?.trim().toLowerCase() !== 'false';
+  const refreshThread = process.env.CODEX_ACP_REFRESH_INSTRUCTIONS;
+  delete process.env.CODEX_ACP_REFRESH_INSTRUCTIONS;
+  return {
+    titles: enabled('CODEX_ACP_JETBRAINS_GENERATE_TITLES'),
+    suggestions: enabled('CODEX_ACP_PROMPT_SUGGESTIONS'),
+    capture: process.env.CODEX_ACP_JETBRAINS_CAPTURE_REQUESTS === 'true',
+    contextProfile,
+    configureSessionContext,
+    refreshThread,
+    instructionUpdate() {
+      const current = profileInstructions(contextProfile).join('\n\n');
+      return 'Codex ACP settings update. Replace previous Codex ACP custom instructions, tool-use rules ' +
+        'and capability requests with the following current settings.\n\n' +
+        (current || 'All optional Codex ACP instructions are disabled.');
+    },
+    previewSource: null,
+    requests: new Map(),
+    requestBytes: 0,
+    traceRoot: null,
+    traceRequests: new Map(),
+    clearedAt: 0,
+    describe() {
+      return { titles: this.titles, suggestions: this.suggestions, capture: this.capture };
+    },
+    clearRequests() {
+      this.previewSource = null;
+      this.requests.clear();
+      this.requestBytes = 0;
+      this.traceRequests.clear();
+      this.clearedAt = Date.now();
+    },
+  };
+}
+
+function promptPurpose(request) {
+  const prompt = request.request ?? request;
+  if (prompt.text?.format?.schema?.properties?.title) return 'Chat title';
+  const lastUser = Array.isArray(prompt.input) ? prompt.input.findLast((item) => item?.role === 'user') : null;
+  const text = Array.isArray(lastUser?.content)
+    ? lastUser.content.find((part) => typeof part?.text === 'string')?.text : lastUser?.content;
+  if (typeof text === 'string' && text.startsWith('This is an app-generated request for a suggested next user message.')) {
+    return 'Next-message suggestion';
+  }
+  if (typeof text === 'string' && text.startsWith('Your task is to generate a very short title for a conversation')) {
+    return 'Chat title';
+  }
+  return null;
+}
+
+function trimOllamaJournal(settings) {
+  while (settings.requests.size > maxRecordedRequests || settings.requestBytes > maxRecordedRequestBytes) {
+    const oldest = settings.requests.values().next().value;
+    settings.requests.delete(oldest.id);
+    if (oldest.body !== null) settings.requestBytes -= oldest.bytes;
+    settings.requestBytes -= oldest.responseBytes;
+    if (settings.previewSource?.id === oldest.id) settings.previewSource = null;
+  }
+}
+
+function recordOllamaRequest(request, body, target, path, modelRequestedByCodex, routing) {
+  const settings = process[Symbol.for(jetBrainsSettingsKey)];
+  if (!settings?.capture) return null;
+  const bytes = Buffer.byteLength(body);
+  const entry = {
+    id: randomUUID(),
+    startedAt: Date.now(),
+    destination: target.origin + target.pathname,
+    model: request.model ?? null,
+    modelRequestedByCodex,
+    ...routing.modelBilling.get(request.model),
+    purpose: path === '/responses/compact' ? 'Context compaction' : promptPurpose(request),
+    bytes,
+    body: bytes <= maxRecordedRequestBytes ? body : null,
+    status: 'Started',
+    receivedAt: null,
+    response: null,
+    responseBytes: 0,
+    usage: null,
+  };
+  settings.requests.set(entry.id, entry);
+  if (entry.body !== null) settings.requestBytes += bytes;
+  trimOllamaJournal(settings);
+  return entry;
+}
+
+async function* recordOllamaResponse(stream, entry, sse) {
+  const settings = process[Symbol.for(jetBrainsSettingsKey)];
+  const decoder = new TextDecoder();
+  let pending = '';
+  let ignoreLine = false;
+  let chunks = [];
+  let bytes = 0;
+  let complete = false;
+  let finalStatus = null;
+  const update = (response) => {
+    entry.usage = response?.usage ?? entry.usage;
+    switch (response?.status) {
+      case 'completed': finalStatus = 'Completed'; break;
+      case 'failed': finalStatus = 'Failed'; break;
+      case 'incomplete': finalStatus = 'Incomplete'; break;
+      case 'cancelled': finalStatus = 'Cancelled'; break;
+    }
+  };
+  const readEvent = () => {
+    if (!pending.startsWith('data:') || !/"response\.(?:completed|failed|incomplete|cancelled)"/.test(pending)) return;
+    try { update(JSON.parse(pending.slice(5)).response); } catch {}
+  };
+  try {
+    for await (const chunk of stream) {
+      const buffer = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+      if (chunks !== null) {
+        bytes += buffer.length;
+        const requestBytes = entry.body === null ? 0 : entry.bytes;
+        if (bytes > maxRecordedResponseBytes || requestBytes + bytes > maxRecordedRequestBytes ||
+            settings.requests.get(entry.id) !== entry) chunks = null;
+        else chunks.push(buffer);
+      }
+      if (sse) {
+        const lines = decoder.decode(buffer, { stream: true }).split('\n');
+        for (let index = 0; index < lines.length; index++) {
+          if (!ignoreLine) {
+            if (pending.length + lines[index].length <= 1024 * 1024) {
+              pending += lines[index];
+            } else {
+              pending = '';
+              ignoreLine = true;
+            }
+          }
+          if (index < lines.length - 1) {
+            readEvent();
+            pending = '';
+            ignoreLine = false;
+          }
+        }
+      }
+      yield chunk;
+    }
+    if (sse) {
+      pending += decoder.decode();
+      readEvent();
+    }
+    complete = true;
+  } finally {
+    if (settings.requests.get(entry.id) === entry && chunks !== null) {
+      entry.response = Buffer.concat(chunks, bytes).toString('utf8');
+      entry.responseBytes = bytes;
+      settings.requestBytes += bytes;
+      if (!sse) {
+        try { update(JSON.parse(entry.response)); } catch {}
+      }
+      trimOllamaJournal(settings);
+    }
+    entry.receivedAt = Date.now();
+    entry.status = entry.httpStatus >= 400 ? 'Failed' : finalStatus ?? (complete ? 'Completed' : 'Cancelled');
+  }
+}
+
+function captureIsComplete(reference) {
+  return reference?.shard != null && (!reference.capture || reference.capture.status === 'complete') &&
+    (reference.parts ?? []).every(captureIsComplete);
+}
+
+async function readTraceBody(bundle, reference, shards = new Map()) {
+  if (!captureIsComplete(reference)) return null;
+  let bytes = 0;
+  async function assemble(ref) {
+    const number = ref.shard;
+    if (!Number.isSafeInteger(number) || number < 1) throw new Error('Invalid Codex trace shard.');
+    const path = join(bundle, 'payloads', String(number).padStart(6, '0') + '.zst');
+    let data = shards.get(path);
+    if (!data) {
+      data = await decompressTraceShard(await readFile(path), {
+        finishFlush: zlibConstants.ZSTD_e_flush,
+        maxOutputLength: maxRecordedRequestBytes * 2,
+      });
+      shards.set(path, data);
+      if (shards.size > 2) shards.delete(shards.keys().next().value);
+    }
+    // Codex stores each record as an ID length, a payload length, then the ID and payload bytes.
+    for (let offset = 0; offset + 10 <= data.length;) {
+      const idStart = offset + 10;
+      const start = idStart + data.readUInt16LE(offset);
+      const end = start + Number(data.readBigUInt64LE(offset + 2));
+      if (end > data.length) break;
+      if (data.toString('utf8', idStart, start) === ref.raw_payload_id) {
+        bytes += end - start;
+        if (bytes > maxRecordedRequestBytes) throw new Error('The trace body exceeds the viewer size limit.');
+        const content = data.toString('utf8', start, end);
+        const parts = ref.parts ?? [];
+        if (!parts.length) return content;
+        const fragments = JSON.parse(content);
+        if (!Array.isArray(fragments) || fragments.length !== parts.length + 1 ||
+          fragments.some((fragment) => typeof fragment !== 'string')) {
+          throw new Error('Invalid Codex trace payload fragments.');
+        }
+        let body = fragments[0];
+        for (const [index, part] of parts.entries()) body += await assemble(part) + fragments[index + 1];
+        return body;
+      }
+      offset = end;
+    }
+    throw new Error('Codex has not published the trace body yet.');
+  }
+  return await assemble(reference);
+}
+
+async function listTraceRequests(settings) {
+  const clearedAt = settings.clearedAt;
+  const root = settings.traceRoot;
+  const folders = (await readdir(root, { withFileTypes: true }))
+    .filter((entry) => entry.isDirectory() && entry.name.startsWith('trace-'));
+  const bundles = await Promise.all(folders.map(async (entry) => {
+    const path = join(root, entry.name);
+    const details = await stat(join(path, 'trace.jsonl')).catch(() => null);
+    return details && details.mtimeMs >= clearedAt ? { path, modified: details.mtimeMs } : null;
+  }));
+  const requests = new Map();
+  for (const bundle of bundles.filter(Boolean).sort((a, b) => b.modified - a.modified).slice(0, maxRecordedRequests)) {
+    const input = createReadStream(join(bundle.path, 'trace.jsonl'), { encoding: 'utf8' });
+    for await (const line of createInterface({ input, crlfDelay: Infinity })) {
+      let event;
+      try {
+        event = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const payload = event.payload;
+      if (!payload || event.wall_time_unix_ms < clearedAt) continue;
+      const id = payload.inference_call_id ?? payload.compaction_request_id;
+      if (payload.type === 'inference_started' || payload.type === 'compaction_request_started') {
+        if (typeof id !== 'string') continue;
+        requests.set(id, {
+          id,
+          startedAt: event.wall_time_unix_ms,
+          destination: payload.provider_name,
+          model: payload.model,
+          threadId: payload.thread_id,
+          purpose: payload.type === 'compaction_request_started' ? 'Context compaction' : null,
+          status: 'Started',
+          bodyAvailable: captureIsComplete(payload.request_payload),
+          preparedAvailable: captureIsComplete(payload.prepared_prompt_payload),
+          warmupAvailable: captureIsComplete(payload.warmup_context_payload),
+          bundle: bundle.path,
+          request: payload.request_payload,
+          prepared: payload.prepared_prompt_payload,
+          warmup: payload.warmup_context_payload,
+          response: null,
+          receivedAt: null,
+        });
+      } else {
+        const row = requests.get(id);
+        if (!row) continue;
+        if (payload.type.endsWith('_completed')) row.status = 'Completed';
+        else if (payload.type.endsWith('_failed')) row.status = 'Failed';
+        else if (payload.type.endsWith('_cancelled')) row.status = 'Cancelled';
+        else continue;
+        row.response = payload.response_payload ?? payload.partial_response_payload ?? null;
+        if (row.response || row.status === 'Completed') row.receivedAt = event.wall_time_unix_ms;
+      }
+    }
+  }
+  if (clearedAt !== settings.clearedAt) return [];
+  const latest = Array.from(requests.values()).sort((a, b) => b.startedAt - a.startedAt).slice(0, maxRecordedRequests);
+  settings.traceRequests = new Map(latest.map((entry) => [entry.id, entry]));
+  return latest;
+}
+
+async function readTraceUsage(bundle, reference, shards) {
+  try {
+    const response = await readTraceBody(bundle, reference, shards);
+    return response ? JSON.parse(response).token_usage ?? null : null;
+  } catch {
+    // Some responses are still being written or exceed the trace capture budget.
+    return null;
+  }
+}
+
+async function listTraceRequestSummaries(settings) {
+  const clearedAt = settings.clearedAt;
+  const summaries = [];
+  const shards = new Map();
+  const previous = settings.traceRequests;
+  for (const row of await listTraceRequests(settings)) {
+    const { bundle, request, prepared, warmup, response, purposeRead, ...summary } = row;
+    if (!row.purpose) {
+      const cached = previous.get(row.id);
+      if (cached?.purposeRead) {
+        row.purpose = cached.purpose;
+        row.purposeRead = true;
+      } else if (row.bodyAvailable) {
+        try {
+          row.purpose = promptPurpose(JSON.parse(await readTraceBody(bundle, request, shards)));
+          row.purposeRead = true;
+        } catch {
+          // The trace body can still be in the process of being written.
+        }
+      }
+    }
+    summaries.push({
+      ...summary, purpose: row.purpose, responseAvailable: captureIsComplete(response),
+      usage: await readTraceUsage(bundle, response, shards),
+    });
+  }
+  return clearedAt === settings.clearedAt ? summaries : [];
+}
+
+async function readRecordedRequest(settings, id, view) {
+  const ollama = settings.requests.get(id);
+  if (ollama) return {
+    body: view === 'response' ? ollama.response : ollama.body, usage: ollama.usage, purpose: ollama.purpose,
+  };
+  const traced = settings.traceRequests.get(id);
+  if (!traced) return { body: null };
+  const reference = view === 'response' ? traced.response : view === 'prepared' ? traced.prepared
+    : view === 'warmup' ? traced.warmup : traced.request;
+  const body = await readTraceBody(traced.bundle, reference);
+  let purpose = traced.purpose;
+  if (body && !purpose && view === 'wire') {
+    try { purpose = promptPurpose(JSON.parse(body)); } catch {}
+  }
+  const usage = await readTraceUsage(traced.bundle, traced.response);
+  return { body, usage, purpose };
+}
+
+async function requestExample(settings, id, draft) {
+  const rows = settings.traceRoot ? await listTraceRequests(settings) : [...settings.requests.values()].reverse();
+  for (const row of rows) {
+    if (row.purpose || (id && row.id !== id)) continue;
+    const ollama = settings.requests.get(row.id);
+    const trace = settings.traceRoot ? row : null;
+    const parse = (body) => body ? JSON.parse(body) : null;
+    const read = async (reference) => {
+      try {
+        return parse(await readTraceBody(trace.bundle, reference));
+      } catch {
+        return null;
+      }
+    };
+    const [body, preparedPrompt] = trace
+      ? await Promise.all([read(trace.request), read(trace.prepared)])
+      : [parse(ollama?.body), null];
+    if (!body && !preparedPrompt) continue;
+    if ((body && promptPurpose(body)) || (preparedPrompt && promptPurpose(preparedPrompt))) continue;
+    const network = ollama?.network;
+    const example = {
+      transport: network ? 'http' : (body?.request ?? body)?.type === 'response.create' ? 'websocket' : null,
+      method: network?.method ?? null,
+      url: network?.url ?? null,
+      headers: network?.headers ?? null,
+      body,
+      ...(preparedPrompt && { preparedPrompt }),
+    };
+    if (!draft) {
+      const warmupContext = trace ? await read(trace.warmup) : null;
+      if (warmupContext) example.warmupContext = warmupContext;
+      return { id: row.id, json: JSON.stringify(example, null, 2) };
+    }
+    const source = settings.previewSource?.id === row.id ? settings.previewSource.body : null;
+    return { id: row.id, ...contextDiff(example, settings.contextProfile ?? {}, draft, source) };
+  }
+  return {};
+}
 
 function replaceOnce(source, original, replacement) {
   const pattern = typeof original === 'string' ? new RegExp(RegExp.escape(original), 'g') : original;
@@ -79,6 +787,7 @@ import { isAbsolute as isJetBrainsPathAbsolute, join as jetBrainsPath } from "no
 
 const jetBrainsSessionControls = process.env.CODEX_ACP_JETBRAINS_PLUGIN === "1";
 const jetBrainsChatFolders = process.env.CODEX_ACP_CHAT_FOLDERS;
+const jetBrainsSettings = process[Symbol.for(${JSON.stringify(jetBrainsSettingsKey)})];
 const jetBrainsPendingResumes = new WeakMap();
 const jetBrainsUnsentPrompts = (${createPendingPromptQueue.toString()})(isDeepStrictEqual2);
 const jetBrainsAccountMismatch = "This chat was created under a different Codex account or workspace. Use Fork Chat to request a branch under the current account.";
@@ -253,10 +962,7 @@ async function jetBrainsOllamaStatus(agent, params, model) {
     providerLines.push("**Server version:** " + version.version, "**Server address:** " + routing.apiRoot);
     if (!Array.isArray(modelInfo?.capabilities)) throw new Error("Model capabilities are unavailable");
     details = modelInfo;
-    const info = details.model_info || {};
-    const contextKey = Object.keys(info).find((key) => key.endsWith(".context_length") && Number.isFinite(info[key]));
-    const context = contextKey ? info[contextKey] : details.details?.context_length;
-    if (Number.isFinite(context)) modelContext = context;
+    modelContext = routing.contextLength(details);
     input = ["text", ...(details.capabilities.includes("vision") ? ["image"] : [])].join(", ");
     modelLines.push("**Input:** " + input);
   } catch (error) {
@@ -271,6 +977,7 @@ async function jetBrainsOllamaStatus(agent, params, model) {
   const usageLines = [
     "**Context used in this chat:** " + (used === null || sessionWindow === null ? "нет данных" : used.toLocaleString("en-US") + " из " + sessionWindow.toLocaleString("en-US") + " токенов (" + Math.round(100 * used / sessionWindow) + "%)"),
   ];
+  usageLines.push("**Configured compaction threshold:** " + (jetBrainsSettings.contextProfile?.compactAt?.toLocaleString("en-US") ?? "Automatic (Codex)"));
   if (modelContext !== null && modelContext !== sessionWindow) {
     usageLines.push("**Model context length:** " + modelContext.toLocaleString("en-US") + " токенов (заявлено Ollama для модели)");
   }
@@ -414,6 +1121,74 @@ function patchBridge(source) {
     const effort = "none";`);
   }
   if (usesJetBrainsPlugin) {
+    // ACP 2.13 reads the workspace after constructing the config. Newer versions read it first.
+    const workspaceSessionConfig = /^    const (configWithWorkspaceRoots|config2) = ([^;]+);\n(    const \{ effectiveConfig,[^\n]*\n)?(    if \(mcpServers\.length === 0\) \{\n      return \{ config: \1, skippedMcpServers: \[\], \.\.\.permissionProfileMetadata \};)$/gm;
+    source = replaceOnce(source, workspaceSessionConfig, ([, configName, initializer, workspaceRead, earlyReturn]) =>
+      `    const originalWorkspaceConfig = ${initializer};\n${workspaceRead ?? ''}` +
+      `    const ${configName} = jetBrainsSettings.configureSessionContext(originalWorkspaceConfig, effectiveConfig?.config ?? {}, Boolean(jetBrainsOllamaRouting));\n${earlyReturn}`);
+    // A resumed thread can replay the previous developer message even after a config change.
+    source = replaceOnce(source, '    return await this.sendRequest({ method: "thread/resume", params });',
+      `    const refresh = jetBrainsSettings.refreshThread === params.threadId && jetBrainsSettings.contextProfile;
+    if (refresh) {
+      params = { ...params, developerInstructions: params.developerInstructions ?? params.config?.developer_instructions ?? "" };
+    }
+    const resumed = await this.sendRequest({ method: "thread/resume", params });
+    if (refresh) {
+      await this.sendRequest({
+        method: "thread/inject_items",
+        params: {
+          threadId: params.threadId,
+          items: [{ type: "message", role: "developer",
+            content: [{ type: "input_text", text: jetBrainsSettings.instructionUpdate() }] }]
+        }
+      });
+      jetBrainsSettings.refreshThread = undefined;
+    }
+    return resumed;`);
+    source = replaceOnce(source, 'function promptSuggestionsEnabled(env = process.env) {',
+      'function promptSuggestionsEnabled(env = process.env) {\n  if (jetBrainsSettings) return jetBrainsSettings.suggestions;');
+    const titleFeatures = JSON.stringify({
+      shell_tool: false, unified_exec: false, apply_patch_freeform: false,
+      code_mode: false, code_mode_only: false, code_mode_host: false,
+      incremental_exec_tools: false, incremental_tools: false,
+      incremental_tools_legacy: false, incremental_tools_legacy_gcp: false,
+      apps: false, plugins: false, remote_plugin: false,
+      skip_host_skill_discovery: true, omit_skill_descriptions: true,
+      hooks: false,
+    });
+    const legacyTitleThread = `    const { thread: epThread } = await this.client.threadStart({
+      cwd: this.cwd,
+      ephemeral: true
+    });`;
+    if (source.includes(legacyTitleThread)) {
+      source = replaceOnce(source, legacyTitleThread, `    const { thread: epThread } = await this.client.threadStart({
+      cwd: this.cwd,
+      ephemeral: true,
+      baseInstructions: "",
+      developerInstructions: "",
+      config: {
+        features: ${titleFeatures},
+        mcp_servers: {},
+        web_search: "disabled",
+        project_doc_max_bytes: 0
+      }
+    });`);
+    } else {
+      const titleThreadConfig = '      // A writable thread can enable project settings that config/read did not see.\n';
+      if (source.includes(titleThreadConfig)) {
+        source = replaceOnce(source, titleThreadConfig,
+          '      baseInstructions: "",\n      developerInstructions: "",\n' + titleThreadConfig);
+        source = replaceOnce(source, /features: \{ \.\.\.recordOrNull\(base\?\.\["features"\]\), hooks: false \},\n(\s+mcp_servers: Object\.fromEntries\(servers\.map)/g,
+          ([, mcp]) => `features: { ...recordOrNull(base?.["features"]), ...${titleFeatures} },\n` +
+            '        web_search: "disabled",\n        project_doc_max_bytes: 0,\n' + mcp);
+      }
+    }
+    source = replaceOnce(source, '    if (sessionState.titleGen) {\n      sessionState.titleGen.onUserMessage(text);',
+      `    if (!jetBrainsSettings.titles && text) {
+      sessionState.titleGen?.markExistingTitle();
+      await this.publishFallbackSessionTitle(sessionState, normalizeSessionTitle(text));
+    } else if (sessionState.titleGen) {
+      sessionState.titleGen.onUserMessage(text);`);
     const commandStart = /^function startFacts\((?:item|\{[^}\n]*\bcommandActions\b[^}\n]*\})\) \{$/gm;
     if (source.match(commandStart)?.length === 1) {
       source = replaceOnce(source, commandStart, ([signature]) => `function startFacts(item) {
@@ -562,7 +1337,111 @@ ${signature.replace('startFacts', 'startCommandFacts')}`);
       /^        (?:const \w+ = )?this\.clientDelivery\.entities\.rewind\(sessionId, cursorId\);$/gm,
       ([line]) => line + '\n        sessionState.hasTurn = remainingTurns;');
 
-    source = replaceOnce(source, `  createAvailableCommands(client) {`, `  async jetBrainsPluginStatus({ sessionId, cwd, model }) {
+    source = replaceOnce(source, `  createAvailableCommands(client) {`, `  async jetBrainsReadSettings({ cwd }) {
+    if (this.providerUpdate !== null) await this.waitForProviderUpdate();
+    await this.ensureAppServer();
+    const client = this.codexAcpClient.appServerClient;
+    const [configuration, requirements] = await Promise.all([
+      this.runWithProcessCheck(() => client.configRead({ cwd, includeLayers: true })),
+      this.runWithProcessCheck(() => client.sendRequest({ method: "configRequirements/read" })).catch(() => null)
+    ]);
+    const features = [];
+    let cursor = null;
+    const seen = new Set();
+    let featuresAvailable = true;
+    do {
+      const page = await this.runWithProcessCheck(() => client.sendRequest({
+        method: "experimentalFeature/list", params: { cursor, limit: 256 }
+      })).catch(() => null);
+      if (!page) {
+        featuresAvailable = false;
+        break;
+      }
+      features.push(...page.data);
+      cursor = page.nextCursor ?? null;
+      if (cursor !== null && seen.has(cursor)) {
+        featuresAvailable = false;
+        break;
+      }
+      seen.add(cursor);
+    } while (cursor !== null);
+    return {
+      configuration,
+      features,
+      featuresAvailable,
+      requirements: requirements?.requirements ?? null,
+      sessionOverrides: this.codexAcpClient.config ?? null,
+      ...this.jetBrainsReadRuntimeSettings()
+    };
+  }
+  jetBrainsReadRuntimeSettings() {
+    const env = process.env;
+    return {
+      acp: jetBrainsSettings.describe(),
+      contextProfile: jetBrainsSettings.contextProfile,
+      ollama: Boolean(jetBrainsOllamaRouting),
+      openAiTrace: jetBrainsSettings.traceRoot !== null,
+      environment: Object.fromEntries([
+        "CODEX_HOME", "CODEX_PATH", "CODEX_ACP_APP_SERVER_CRASH_LIMIT",
+        "CODEX_ACP_APP_SERVER_CRASH_WINDOW_MS", "CODEX_ACP_PROMPT_SUGGESTIONS",
+        "CODEX_ACP_JETBRAINS_GENERATE_TITLES", "CODEX_ROLLOUT_TRACE_ROOT"
+      ].filter((key) => env[key] !== void 0).map((key) => [key, env[key]]))
+    };
+  }
+  async jetBrainsWriteConfig({ keyPath, value, expectedVersion }) {
+    if (this.providerUpdate !== null) await this.waitForProviderUpdate();
+    await this.ensureAppServer();
+    const client = this.codexAcpClient.appServerClient;
+    return await this.runWithProcessCheck(() => client.configBatchWrite({
+      edits: [{ keyPath, value, mergeStrategy: "replace" }],
+      expectedVersion,
+      reloadUserConfig: true
+    }));
+  }
+  jetBrainsWriteRuntimeSettings({ titles, suggestions, capture }) {
+    jetBrainsSettings.titles = titles;
+    jetBrainsSettings.capture = capture;
+    if (!capture) jetBrainsSettings.previewSource = null;
+    if (jetBrainsSettings.suggestions !== suggestions) {
+      jetBrainsSettings.suggestions = suggestions;
+      for (const state of this.sessions.values()) {
+        if (suggestions) {
+          state.promptSuggestions ??= this.createPromptSuggestions(state);
+        } else {
+          void state.promptSuggestions?.clear();
+          state.promptSuggestions = void 0;
+        }
+      }
+    }
+    return this.jetBrainsReadRuntimeSettings();
+  }
+  async jetBrainsListRequests() {
+    return {
+      ...this.jetBrainsReadRuntimeSettings(),
+      requests: jetBrainsSettings.traceRoot ? await jetBrainsSettings.listTraceRequests()
+        : Array.from(jetBrainsSettings.requests.values(), ({ body, response, network, ...metadata }) =>
+        ({ ...metadata, bodyAvailable: body !== null, responseAvailable: response !== null })).reverse()
+    };
+  }
+  async jetBrainsReadRequest({ id, view }) {
+    return await jetBrainsSettings.readRequest(id, view);
+  }
+  async jetBrainsRequestExample({ id, draft }) {
+    return await jetBrainsSettings.requestExample(id, draft);
+  }
+  jetBrainsContextBudget({ sessionId }) {
+    const session = this.sessions.get(sessionId);
+    if (!session) return {};
+    const routing = jetBrainsOllamaRouting;
+    const model = ModelId.fromString(session.currentModelId).model;
+    const maximum = routing?.models.get(model)?.contextLength;
+    return {
+      window: session.modelContextWindow,
+      maximum,
+      ...(jetBrainsSettings.contextProfile?.window == null ? { automatic: session.modelContextWindow } : {}),
+    };
+  }
+  async jetBrainsPluginStatus({ sessionId, cwd, model }) {
     if (jetBrainsOllamaRouting) return jetBrainsOllamaStatus(this, { sessionId, cwd }, model);
     if (this.providerUpdate !== null) await this.waitForProviderUpdate();
     await this.ensureAppServer();
@@ -585,9 +1464,11 @@ ${signature.replace('startFacts', 'startCommandFacts')}`);
         logger.error('Failed to load saved session settings for Codex status', error);
       }
     }
-    const message = session
+    const status = session
       ? this.availableCommands.buildStatusMessage({ ...session, account, rateLimits })
       : this.availableCommands.formatRateLimitLines(rateLimits).join('  \\n');
+    const threshold = jetBrainsSettings.contextProfile?.compactAt?.toLocaleString("en-US") ?? "Automatic (Codex)";
+    const message = status + '  \\n**Configured compaction threshold:** ' + threshold;
     return {
       message,
       account: this.availableCommands.formatAccountInfo(account),
@@ -617,7 +1498,16 @@ ${signature.replace('startFacts', 'startCommandFacts')}`);
     const route = '.onRequest(methods.agent.logout, (ctx) => getAgent().logout(ctx.params))';
     source = replaceOnce(source, route, route +
       '.onRequest("_codex_acp/status", external_exports.object({ sessionId: external_exports.string().optional(), cwd: external_exports.string().optional(), provider: external_exports.string().optional(), model: external_exports.string().optional() }), (ctx) => getAgent().jetBrainsPluginStatus(ctx.params))' +
-      '.onRequest("_codex_acp/cli_session_saved", external_exports.object({ sessionId: external_exports.string() }), (ctx) => getAgent().jetBrainsCliSessionSaved(ctx.params.sessionId))');
+      '.onRequest("_codex_acp/cli_session_saved", external_exports.object({ sessionId: external_exports.string() }), (ctx) => getAgent().jetBrainsCliSessionSaved(ctx.params.sessionId))' +
+      '.onRequest("_codex_acp/settings_read", external_exports.object({ cwd: external_exports.string() }), (ctx) => getAgent().jetBrainsReadSettings(ctx.params))' +
+      '.onRequest("_codex_acp/settings_runtime", external_exports.object({}), () => getAgent().jetBrainsReadRuntimeSettings())' +
+      '.onRequest("_codex_acp/context_budget", external_exports.object({ sessionId: external_exports.string() }), (ctx) => getAgent().jetBrainsContextBudget(ctx.params))' +
+      '.onRequest("_codex_acp/config_write", external_exports.object({ keyPath: external_exports.string(), value: external_exports.unknown(), expectedVersion: external_exports.string().optional() }), (ctx) => getAgent().jetBrainsWriteConfig(ctx.params))' +
+      '.onRequest("_codex_acp/settings_write", external_exports.object({ titles: external_exports.boolean(), suggestions: external_exports.boolean(), capture: external_exports.boolean() }), (ctx) => getAgent().jetBrainsWriteRuntimeSettings(ctx.params))' +
+      '.onRequest("_codex_acp/requests_list", external_exports.object({}), () => getAgent().jetBrainsListRequests())' +
+      '.onRequest("_codex_acp/request_example", external_exports.object({ id: external_exports.string().optional(), draft: external_exports.unknown().optional() }), (ctx) => getAgent().jetBrainsRequestExample(ctx.params))' +
+      '.onRequest("_codex_acp/request_read", external_exports.object({ id: external_exports.string(), view: external_exports.string().optional() }), (ctx) => getAgent().jetBrainsReadRequest(ctx.params))' +
+      '.onRequest("_codex_acp/requests_clear", external_exports.object({}), () => { jetBrainsSettings.clearRequests(); return {}; })');
   }
   for (const [name, state, count] of [['models', 'modelState', 3], ['modes', 'modeState', 4]]) {
     const option = `${name}: ${state},\n`;
@@ -866,9 +1756,17 @@ ${resume.replaceAll('this.resumeSessionOnce(params)', 'this.resumeSessionOnce(pa
     }];
   }`);
 
+  if (usesJetBrainsPlugin) {
+    source = replaceOnce(source, '  async handleCommandExecution(params) {',
+      `  async handleCommandExecution(params) {
+    if (jetBrainsSettings.contextProfile?.commands === false && !params.networkApprovalContext) {
+      return { decision: "cancel" };
+    }`);
+  }
   source = replaceOnce(source, `  async handleFileChange(params) {
     const decisions = fileChangeDecisionOptions();
     try {`, `  async handleFileChange(params) {
+    if (jetBrainsSettings?.contextProfile?.patch === false) return { decision: "cancel" };
     const decisions = fileChangeDecisionOptions().filter(({ option }) => option.kind !== "allow_always");
     try {
       const item = this.permissionContext.fileChange(params.threadId, params.itemId);
@@ -917,7 +1815,7 @@ function prepareOllamaPatchRequest(request) {
     return {
       type: 'function',
       name: tool.name,
-      description: 'Apply a patch to one file. Use apply_patch for file edits so the IDE can display and request approval for the change.',
+      description: 'Apply a patch to one text file so the IDE can display the change and request approval.',
       parameters: {
         type: 'object',
         properties: {
@@ -1021,9 +1919,11 @@ async function forwardOllamaRequest(incoming, response, baseUrl, prefix, routing
   delete headers.connection;
 
   let body;
+  let recordedRequest;
   let translatePatchResponse = false;
   if (incoming.method === 'POST' && (path === '/responses' || path === '/responses/compact')) {
     const request = await readJson(incoming);
+    const modelRequestedByCodex = typeof request.model === 'string' ? request.model : null;
     if (typeof request.model === 'string' && !routing.models.has(request.model)) {
       const model = routing.models.has(routing.selectedModel) ? routing.selectedModel : routing.defaultModel;
       if (model) {
@@ -1034,10 +1934,20 @@ async function forwardOllamaRequest(incoming, response, baseUrl, prefix, routing
     if (Array.isArray(request.input)) {
       request.input = request.input.filter((item) => !ollamaUnsupportedInput.has(item?.type));
     }
+    const settings = process[Symbol.for(jetBrainsSettingsKey)];
+    const previewBody = settings?.capture && path === '/responses' && !promptPurpose(request)
+      ? JSON.stringify(request) : null;
+    applyOllamaContext(request, routing.contextProfile);
     const hasApplyPatch = prepareOllamaPatchRequest(request);
     translatePatchResponse = path === '/responses' && hasApplyPatch;
-    if (translatePatchResponse) headers['accept-encoding'] = 'identity';
+    const capturing = process[Symbol.for(jetBrainsSettingsKey)]?.capture;
+    if (translatePatchResponse || capturing) headers['accept-encoding'] = 'identity';
     body = JSON.stringify(request);
+    recordedRequest = recordOllamaRequest(request, body, target, path, modelRequestedByCodex, routing);
+    if (previewBody && recordedRequest) {
+      settings.previewSource = Buffer.byteLength(previewBody) <= maxRecordedRequestBytes && recordedRequest.body
+        ? { id: recordedRequest.id, body: previewBody } : null;
+    }
     delete headers['transfer-encoding'];
     headers['content-length'] = Buffer.byteLength(body);
   }
@@ -1045,18 +1955,45 @@ async function forwardOllamaRequest(incoming, response, baseUrl, prefix, routing
 
   const send = target.protocol === 'https:' ? requestHttps : requestHttp;
   const upstream = send(target, { method: incoming.method, headers }, (reply) => {
-    const translate = translatePatchResponse && reply.headers['content-type']?.startsWith('text/event-stream');
+    const sse = reply.headers['content-type']?.startsWith('text/event-stream');
+    const encoding = reply.headers['content-encoding'];
+    const readable = !encoding || encoding === 'identity';
+    const translate = translatePatchResponse && sse && readable;
+    if (recordedRequest) {
+      recordedRequest.httpStatus = reply.statusCode;
+      recordedRequest.receivedAt = Date.now();
+      recordedRequest.status = reply.statusCode >= 400 ? 'Failed' : 'Receiving';
+    }
     const replyHeaders = { ...reply.headers };
     if (translate) {
       delete replyHeaders['content-length'];
       reply.setEncoding('utf8');
     }
     response.writeHead(reply.statusCode, replyHeaders);
-    const stream = translate ? translateOllamaPatchStream(reply) : reply;
+    let stream = recordedRequest && readable
+      ? recordOllamaResponse(reply, recordedRequest, sse) : reply;
+    if (recordedRequest && stream === reply) {
+      reply.once('end', () => {
+        recordedRequest.receivedAt = Date.now();
+        recordedRequest.status = reply.statusCode >= 400 ? 'Failed' : 'Completed';
+      });
+      reply.once('aborted', () => { recordedRequest.status = 'Cancelled'; });
+    }
+    if (translate) stream = translateOllamaPatchStream(stream);
     void pipeline(stream, response).catch(() => response.destroy());
   });
+  if (recordedRequest) recordedRequest.network = {
+    method: upstream.method,
+    url: visibleUrl(target),
+    headers: visibleHeaders(upstream.getHeaders()),
+  };
   response.once('close', () => upstream.destroy());
-  upstream.once('error', () => sendOllamaProxyError(response, 502, 'Could not reach Ollama.'));
+  upstream.once('error', () => {
+    if (recordedRequest && recordedRequest.receivedAt === null) {
+      recordedRequest.status = response.destroyed ? 'Cancelled' : 'Failed';
+    }
+    sendOllamaProxyError(response, 502, 'Could not reach Ollama.');
+  });
   if (body === undefined) {
     incoming.once('error', () => upstream.destroy());
     incoming.pipe(upstream);
@@ -1068,7 +2005,10 @@ async function forwardOllamaRequest(incoming, response, baseUrl, prefix, routing
 async function loadOllamaModels(baseUrl, routing) {
   const url = new URL(baseUrl);
   url.pathname = url.pathname.replace(/\/+$/, '') + '/models';
-  const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+  const [response, tags] = await Promise.all([
+    fetch(url, { signal: AbortSignal.timeout(5000) }),
+    routing.ollamaRead('/api/tags', 'GET').catch(() => null),
+  ]);
   if (!response.ok) throw new Error('HTTP ' + response.status);
   const { data } = await response.json();
   if (!Array.isArray(data)) throw new Error('Invalid model list');
@@ -1078,16 +2018,30 @@ async function loadOllamaModels(baseUrl, routing) {
   const preferred = process.env.CODEX_ACP_PREFERRED_MODEL;
   routing.models = new Set(ids);
   routing.defaultModel = routing.models.has(preferred) ? preferred : ids[0];
-  return Promise.all(ids.map(async (id) => ({
-    id,
-    model: id,
-    displayName: id,
-    description: '',
-    supportedReasoningEfforts: [],
-    defaultReasoningEffort: 'none',
-    inputModalities: (await routing.modelDetails(id))?.capabilities?.includes('vision') ? ['text', 'image'] : ['text'],
-    isDefault: id === routing.defaultModel,
-  })));
+  const installed = new Map((Array.isArray(tags?.models) ? tags.models : [])
+    .map((model) => [model?.model ?? model?.name, model]));
+  return Promise.all(ids.map(async (id) => {
+    const details = await routing.modelDetails(id);
+    const tag = installed.get(id);
+    const host = tag?.remote_host || details?.remote_host;
+    const model = tag?.remote_model || details?.remote_model;
+    if (baseUrl.origin === 'https://ollama.com' || host === 'https://ollama.com' || host === 'https://ollama.com:443') {
+      routing.modelBilling.set(id, { ollamaCloudModel: model || id });
+    } else if ((tag || details) && !host && !model && !/[:-]cloud$/i.test(id)) {
+      routing.modelBilling.set(id, { ollamaLocalModel: true });
+    }
+    return {
+      id,
+      model: id,
+      displayName: id,
+      description: '',
+      supportedReasoningEfforts: [],
+      defaultReasoningEffort: 'none',
+      inputModalities: details?.capabilities?.includes('vision') ? ['text', 'image'] : ['text'],
+      contextLength: modelContextLength(details),
+      isDefault: id === routing.defaultModel,
+    };
+  }));
 }
 
 async function createOllamaModelCatalog(bridgeUrl, models, configuredPath) {
@@ -1102,6 +2056,10 @@ async function createOllamaModelCatalog(bridgeUrl, models, configuredPath) {
   const entries = new Map(catalog.models.map((entry) => [entry.slug, entry]));
   for (const model of models) {
     const configured = entries.get(model.id);
+    const defaultWindow = configured?.context_window ?? 272000;
+    const maximum = model.contextLength ?? configured?.max_context_window ?? defaultWindow;
+    const requestedWindow = contextProfile?.window === 'maximum' ? maximum :
+      tokenLimit(contextProfile?.window) ?? defaultWindow;
     const entry = {
       ...template,
       ...configured,
@@ -1121,8 +2079,8 @@ async function createOllamaModelCatalog(bridgeUrl, models, configuredPath) {
       supports_search_tool: false,
       use_responses_lite: false,
       input_modalities: model.inputModalities,
-      context_window: configured?.context_window ?? 272000,
-      max_context_window: configured?.max_context_window ?? 272000,
+      context_window: contextProfile ? Math.min(requestedWindow, maximum) : defaultWindow,
+      max_context_window: contextProfile ? maximum : configured?.max_context_window ?? defaultWindow,
       effective_context_window_percent: configured?.effective_context_window_percent ?? 95,
     };
     delete entry.tool_mode;
@@ -1144,11 +2102,14 @@ async function configureOllamaCompatibility(bridgeUrl) {
   const prefix = '/' + randomUUID();
   const routing = {
     models: new Set(),
+    modelBilling: new Map(),
     defaultModel: null,
     selectedModel: null,
     catalogPath: null,
     modelOptions: [],
     setupError: null,
+    contextProfile,
+    contextLength: modelContextLength,
     apiRoot: modelDetailsUrl.origin + apiPath,
     async ollamaRead(path, method = "POST", body) {
       const response = await fetch(new URL(path, modelDetailsUrl), {
@@ -1206,6 +2167,21 @@ async function runLauncher() {
   process.argv[1] = fileURLToPath(bridgeUrl);
 
   if (process.argv[2] !== 'cli') {
+    if (process.env.CODEX_ACP_JETBRAINS_PLUGIN === '1') {
+      delete process.env.CODEX_ACP_JETBRAINS_CONTEXT;
+      const settings = createJetBrainsSettings();
+      process[Symbol.for(jetBrainsSettingsKey)] = settings;
+      settings.listTraceRequests = () => listTraceRequestSummaries(settings);
+      settings.readRequest = (id, view) => readRecordedRequest(settings, id, view);
+      settings.requestExample = (id, draft) => requestExample(settings, id, draft);
+      if (settings.capture && process.env.CODEX_ACP_JETBRAINS_OLLAMA !== '1') {
+        const managedTraceRoot = process.env.CODEX_ACP_JETBRAINS_TRACE_ROOT;
+        const directory = managedTraceRoot || mkdtempSync(join(tmpdir(), 'codex-acp-trace-'));
+        if (!managedTraceRoot) process.once('exit', () => rmSync(directory, { recursive: true, force: true }));
+        settings.traceRoot = directory;
+        process.env.CODEX_ROLLOUT_TRACE_ROOT = directory;
+      }
+    }
     if (process.env.CODEX_ACP_JETBRAINS_PLUGIN === '1' && process.env.CODEX_ACP_JETBRAINS_OLLAMA === '1') {
       await configureOllamaCompatibility(bridgeUrl);
     }

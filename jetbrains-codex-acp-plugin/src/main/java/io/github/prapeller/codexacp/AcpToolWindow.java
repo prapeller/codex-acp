@@ -103,6 +103,7 @@ public final class AcpToolWindow implements ToolWindowFactory, DumbAware {
         if (view.cli != null) {
             actions.add(view.cliAction());
         }
+        actions.add(view.settingsAction());
         window.setTitleActions(actions);
         if (window instanceof ToolWindowEx tabbedWindow) {
             hideHeaderOptions(tabbedWindow, view);
@@ -162,6 +163,7 @@ public final class AcpToolWindow implements ToolWindowFactory, DumbAware {
         });
         private final EnumMap<Component, String> newestVersions = new EnumMap<>(Component.class);
         private final HashMap<String, AcpChat> chats = new HashMap<>();
+        private AcpSettingsPopup settingsPopup;
         private AcpChat chatPanel;
         private CliSession cliSession;
         private CodexHistory.Session openedSession;
@@ -219,6 +221,56 @@ public final class AcpToolWindow implements ToolWindowFactory, DumbAware {
             return !disposed && !project.isDisposed() && !busy && cliSession == null && installedVersions != null;
         }
 
+        private DumbAwareAction settingsAction() {
+            return new DumbAwareAction("Codex ACP Settings", "Show Codex settings and model requests", AllIcons.General.GearPlain) {
+                @Override public ActionUpdateThread getActionUpdateThread() { return ActionUpdateThread.EDT; }
+
+                @Override public void actionPerformed(AnActionEvent event) {
+                    if (settingsPopup != null && settingsPopup.visible()) {
+                        settingsPopup.bringToFront();
+                        return;
+                    }
+                    var chat = chatPanel;
+                    settingsPopup = new AcpSettingsPopup(project, chat, this::applyPreferences, () -> reconnectSettingsChat(chat));
+                    settingsPopup.show();
+                }
+
+                private void applyPreferences(AcpSettingsPopup.Preferences preferences) {
+                    for (var openProject : ProjectManager.getInstance().getOpenProjects()) {
+                        var view = openProject.getUserData(VIEW);
+                        if (view == null || view.disposed) continue;
+                        if (view.chatPanel != null) view.chatPanel.applyRuntimePreferences(preferences);
+                        view.chats.values().forEach(chat -> chat.applyRuntimePreferences(preferences));
+                        if (view.cliSession != null && view.cliSession.emptyChat() != null) {
+                            view.cliSession.emptyChat().applyRuntimePreferences(preferences);
+                        }
+                    }
+                }
+            };
+        }
+
+        private boolean reconnectSettingsChat(AcpChat chat) {
+            if (!ready() || chat == null || chat != chatPanel || !chat.isIdle() || chatLocation == null) return false;
+            var draft = chat.draft();
+            var location = chatLocation;
+            var session = openedSession;
+            setBusy(true);
+            chat.prepareConnectionHandoff("Reconnecting Codex…").whenComplete((id, failure) ->
+                    SwingUtilities.invokeLater(() -> {
+                        if (disposed || project.isDisposed() || chat != chatPanel) return;
+                        setBusy(false);
+                        if (failure != null) {
+                            chat.connectionHandoffFailed(failure);
+                            return;
+                        }
+                        body.remove(chat.component());
+                        Disposer.dispose(chat);
+                        chatPanel = null;
+                        showChat(session, chat.projectId(), location, draft, id, chat.provider());
+                    }));
+            return true;
+        }
+
         private DumbAwareAction cliAction() {
             return new DumbAwareAction("Open in Codex CLI", "Continue this session in Codex CLI", AllIcons.Nodes.Console) {
                 @Override public ActionUpdateThread getActionUpdateThread() { return ActionUpdateThread.EDT; }
@@ -261,13 +313,13 @@ public final class AcpToolWindow implements ToolWindowFactory, DumbAware {
             var session = openedSession;
             var draft = fromSlashCommand ? AcpMessage.EMPTY : chat.draft();
             setBusy(true);
-            chat.prepareCliHandoff().whenComplete((id, failure) -> SwingUtilities.invokeLater(() -> {
+            chat.prepareConnectionHandoff("Opening this session in Codex CLI…").whenComplete((id, failure) -> SwingUtilities.invokeLater(() -> {
                 if (disposed || project.isDisposed() || chatPanel != chat) {
                     return;
                 }
                 if (failure != null) {
                     setBusy(false);
-                    chat.cliHandoffFailed(failure);
+                    chat.connectionHandoffFailed(failure);
                     return;
                 }
                 var owner = Disposer.newDisposable("Codex CLI session");
@@ -289,7 +341,7 @@ public final class AcpToolWindow implements ToolWindowFactory, DumbAware {
                     setBusy(false);
                     if (error != null) {
                         Disposer.dispose(owner);
-                        chat.cliHandoffFailed(error);
+                        chat.connectionHandoffFailed(error);
                         return;
                     }
                     var emptyChat = id.isBlank() ? chat : null;
@@ -363,7 +415,7 @@ public final class AcpToolWindow implements ToolWindowFactory, DumbAware {
             chatPanel = chat;
             chat.returnFromCli(draft);
             if (failure != null) {
-                chat.cliHandoffFailed(failure);
+                chat.connectionHandoffFailed(failure);
             }
             body.add(chat.component(), BorderLayout.CENTER);
             body.revalidate();
@@ -422,7 +474,7 @@ public final class AcpToolWindow implements ToolWindowFactory, DumbAware {
 
         private void setStatus(String message) {
             status.setText(message);
-            status.setToolTipText(message);
+            AcpTooltip.set(status, message);
             statusLine.setVisible(!message.isBlank() || retry.isVisible());
         }
 
@@ -875,7 +927,7 @@ public final class AcpToolWindow implements ToolWindowFactory, DumbAware {
             public void updateCustomComponent(JComponent component, Presentation presentation) {
                 var button = (JButton) component;
                 button.setText(presentation.getText());
-                button.setToolTipText(presentation.getDescription());
+                AcpTooltip.set(button, presentation.getDescription());
                 button.setEnabled(presentation.isEnabled());
                 button.repaint();
             }
@@ -963,6 +1015,7 @@ public final class AcpToolWindow implements ToolWindowFactory, DumbAware {
 
         private void showChat(CodexHistory.Session session, String projectId,
                               ChatLocation location, AcpMessage draft, String savedId, AcpChat.Provider provider) {
+            if (settingsPopup != null) settingsPopup.close();
             if (chatPanel != null) {
                 body.remove(chatPanel.component());
                 var previousId = chatPanel.sessionId();
@@ -978,7 +1031,8 @@ public final class AcpToolWindow implements ToolWindowFactory, DumbAware {
             boolean start = chatPanel == null;
             if (start) {
                 chatPanel = new AcpChat(project, location.directory(), savedId, projectId, provider,
-                        this::switchProvider, ignored -> updateChatContext(), cli == null ? null : () -> openCli(true));
+                        this::switchProvider, ignored -> updateChatContext(), cli == null ? null : () -> openCli(true),
+                        this::reconnectSettingsChat);
                 Disposer.register(this, chatPanel);
             }
             chatPanel.setSourceDirectory(location.directory());
@@ -1000,6 +1054,7 @@ public final class AcpToolWindow implements ToolWindowFactory, DumbAware {
             disposed = true;
             releaseTimer.stop();
             limits.close();
+            if (settingsPopup != null) settingsPopup.close();
             HelpTooltip.dispose(chatContext);
             if (project.getUserData(VIEW) == this) {
                 project.putUserData(VIEW, null);

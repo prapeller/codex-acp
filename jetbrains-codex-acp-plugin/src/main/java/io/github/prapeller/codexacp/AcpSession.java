@@ -6,6 +6,8 @@ import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
+import com.intellij.openapi.util.io.FileUtil;
+import com.intellij.util.concurrency.AppExecutorUtil;
 
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
@@ -13,6 +15,7 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Map;
@@ -70,13 +73,29 @@ final class AcpSession implements AutoCloseable {
         builder.environment().remove("NODE_OPTIONS");
         builder.environment().putAll(launch.environment());
         builder.environment().putAll(sessionEnvironment);
-        process = builder.start();
+        Path traceDirectory = null;
+        if ("true".equals(sessionEnvironment.get(AcpSettingsPopup.CAPTURE_ENV)) &&
+                !"1".equals(sessionEnvironment.get("CODEX_ACP_JETBRAINS_OLLAMA"))) {
+            traceDirectory = Files.createTempDirectory("codex-acp-trace-");
+            builder.environment().put("CODEX_ACP_JETBRAINS_TRACE_ROOT", traceDirectory.toString());
+        }
+        try {
+            process = builder.start();
+        } catch (IOException | RuntimeException failure) {
+            if (traceDirectory != null) FileUtil.delete(traceDirectory.toFile());
+            throw failure;
+        }
+        if (traceDirectory != null) {
+            var directoryToDelete = traceDirectory;
+            process.onExit().thenRunAsync(() -> FileUtil.delete(directoryToDelete.toFile()),
+                    AppExecutorUtil.getAppExecutorService());
+        }
         output = new BufferedWriter(new OutputStreamWriter(process.getOutputStream(), StandardCharsets.UTF_8));
         Thread.ofVirtual().name("Codex ACP reader").start(this::receive);
     }
 
     CompletableFuture<JsonObject> initialize() {
-        var clientInfo = object("name", "jetbrains-codex-acp-plugin", "title", "JetBrains Codex ACP Plugin", "version", "0.0.2");
+        var clientInfo = object("name", "jetbrains-codex-acp-plugin", "title", "JetBrains Codex ACP Plugin", "version", "0.0.3");
         var capabilities = new JsonObject();
         var sessionCapabilities = new JsonObject();
         sessionCapabilities.add("cursors", new JsonObject());
