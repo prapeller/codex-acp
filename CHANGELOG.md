@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.0.4
+
+### Added
+
+- The chat progress indicator shows preparation, waiting, reasoning, tool activity, and streaming stages with elapsed time.
+- **Reconnect and retry** appears after 45 seconds without a response for eligible OpenAI requests. The plugin stops the request, checks that the interrupted turn is still last and has no model or tool activity, and resends the original message and attachments after rewinding it. Any new draft stays in the composer.
+- Saved OpenAI chats refresh before sending the next message after 15 minutes of inactivity. The refresh is skipped while subagents or background terminals are active.
+
+### Fixed
+
+- Managed ACP updates can activate adapter 2.17.0. The launcher handles its workspace configuration, session cursor changes, and session mode requests alongside earlier adapter versions.
+- The screenshot selection overlay and crop align across fractionally scaled X11 monitors. Screenshots use FFmpeg's X11 capture when the video tools are available, with Java screen capture as a fallback.
+
 ## 0.0.3
 
 ### Provider context and permissions

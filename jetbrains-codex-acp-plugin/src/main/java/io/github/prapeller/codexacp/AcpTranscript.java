@@ -79,7 +79,9 @@ final class AcpTranscript extends JLayeredPane {
     private final JPanel rows = new JPanel();
     private final JBScrollPane scroll = new JBScrollPane();
     private final JButton jumpToLatest = new JButton(AllIcons.General.ArrowDown);
-    private final JBLabel working = new JBLabel();
+    private final JPanel working = new JPanel(new BorderLayout(JBUI.scale(8), 0));
+    private final JBLabel progress = new JBLabel();
+    private final ActionLink retry = new ActionLink("Reconnect and retry");
     private final List<Row> entries = new ArrayList<>();
     private final HashMap<String, Row> messageIds = new HashMap<>();
     private final HashMap<String, ToolCard> tools = new HashMap<>();
@@ -94,7 +96,7 @@ final class AcpTranscript extends JLayeredPane {
     private int scrollValue;
 
     AcpTranscript(Project project, Path directory, Supplier<Path> sourceDirectory, Consumer<String> rewind,
-                        Predicate<List<AcpDiff>> restore) {
+                        Predicate<List<AcpDiff>> restore, Runnable retryPrompt) {
         this.project = project;
         this.directory = directory;
         this.sourceDirectory = sourceDirectory;
@@ -123,9 +125,14 @@ final class AcpTranscript extends JLayeredPane {
         });
         add(jumpToLatest, PALETTE_LAYER);
 
-        working.setIcon(AnimatedIcon.Big.INSTANCE);
-        AcpTooltip.set(working, "Codex is working");
-        working.getAccessibleContext().setAccessibleName("Codex is working");
+        working.setBackground(CHAT_BACKGROUND);
+        working.setBorder(JBUI.Borders.empty(2, 6));
+        progress.setIcon(AnimatedIcon.Big.INSTANCE);
+        progress.setIconTextGap(JBUI.scale(8));
+        retry.addActionListener(event -> retryPrompt.run());
+        AcpTooltip.set(retry, "Stop this request and resend it only if Codex has not started responding");
+        working.add(progress, BorderLayout.CENTER);
+        working.add(retry, BorderLayout.EAST);
         working.setVisible(false);
         add(working, PALETTE_LAYER);
 
@@ -173,12 +180,19 @@ final class AcpTranscript extends JLayeredPane {
         if (jumpToLatest.isVisible()) {
             top = Math.min(top, jumpToLatest.getY() - indicatorSize.height - JBUI.scale(4));
         }
-        working.setBounds(Math.max(0, (getWidth() - indicatorSize.width) / 2),
-                Math.max(0, top), indicatorSize.width, indicatorSize.height);
+        int width = Math.min(getWidth(), indicatorSize.width);
+        working.setBounds((getWidth() - width) / 2, Math.max(0, top), width, indicatorSize.height);
     }
 
-    void setWorking(boolean active) {
-        working.setVisible(active);
+    void setWorking(String text, boolean canRetry) {
+        if (text.isEmpty()) {
+            working.setVisible(false);
+            return;
+        }
+        progress.setText(text);
+        retry.setVisible(canRetry);
+        layoutWorkingIndicator();
+        working.setVisible(true);
     }
 
     void update(JsonObject update) {
@@ -594,7 +608,7 @@ final class AcpTranscript extends JLayeredPane {
 
     void close() {
         closed = true;
-        setWorking(false);
+        setWorking("", false);
         entries.forEach(Row::stop);
     }
 

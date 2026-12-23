@@ -106,6 +106,8 @@ final class AcpChat implements Disposable, AcpSession.Client {
     private static final String NORMAL_SPEED = "normal";
     private static final Icon SEND_ICON = new SendIcon();
     private static final int MIN_TRANSCRIPT_HEIGHT = 48;
+    private static final long RECONNECT_IDLE_MS = TimeUnit.MINUTES.toMillis(15);
+    private static final int FIRST_RESPONSE_WARNING_SECONDS = 45;
     private static final String VIDEO_SIGN_IN_NOTICE = ChatGptDictation.VIDEO_AUDIO_HINT
             + " Open an OpenAI chat and choose Status → Sign In. "
             + "Turn off Microphone to send a recording without audio or a ChatGPT sign-in.";
@@ -157,6 +159,8 @@ final class AcpChat implements Disposable, AcpSession.Client {
     private volatile boolean disposed;
     private volatile boolean writer;
     private PromptTurn promptTurn;
+    private long lastPromptFinished;
+    private final Timer progressTimer = new Timer(1000, event -> updateWorkingIndicator());
     private AcpContextSettings.Profile contextProfile;
     private AcpContextSettings.Capability requestedCapability;
     private boolean oneTurnContextUsed;
@@ -174,9 +178,18 @@ final class AcpChat implements Disposable, AcpSession.Client {
 
     private static final class PromptTurn {
         private final StringBuilder assistantTail = new StringBuilder();
+        private final long started = System.nanoTime();
+        private volatile long sentAt;
         private volatile boolean cancelled;
-        private boolean sent;
-        private boolean finished;
+        private volatile boolean finished;
+        private String retryCursor = "";
+        private boolean retryRequested;
+        private String activity = "";
+
+        boolean waitingTooLong() {
+            return sentAt != 0 && activity.isEmpty() && !cancelled && !finished &&
+                    System.nanoTime() - sentAt >= TimeUnit.SECONDS.toNanos(FIRST_RESPONSE_WARNING_SECONDS);
+        }
     }
 
     private record Selection(List<Choice> choices, String current, boolean booleanValue) {
@@ -237,7 +250,8 @@ final class AcpChat implements Disposable, AcpSession.Client {
         this.reconnectContext = reconnectContext;
         prompt = new PromptField(project, directory);
         slashCommands = new AcpSlashCommands(prompt);
-        transcript = new AcpTranscript(project, directory, () -> sourceDirectory, this::rewind, this::restoreChanges);
+        transcript = new AcpTranscript(project, directory, () -> sourceDirectory, this::rewind, this::restoreChanges,
+                this::retryWaitingPrompt);
         approvals = new AcpApproval(project, root, () -> sourceDirectory, transcript::reviewDiff);
         root.setBorder(JBUI.Borders.empty(5));
         root.setBackground(AcpTranscript.CHAT_BACKGROUND);
@@ -863,12 +877,38 @@ final class AcpChat implements Disposable, AcpSession.Client {
     }
 
     private void sendPrepared(AcpMessage current, AcpMessage display, CompletableFuture<JsonArray> prepared) {
+        if (provider == Provider.CODEX && writer && lastPromptFinished != 0 &&
+                System.currentTimeMillis() - lastPromptFinished >= RECONNECT_IDLE_MS) {
+            // Refresh before sending anything. Keep the original draft in place if setup fails.
+            prompt.setEditable(false);
+            setBusy(true, "Reconnecting after inactivity…");
+            settingsRequest("_codex_acp/refresh", object("sessionId", sessionId))
+                    .whenComplete((result, failure) -> onEdt(() -> {
+                        prompt.setEditable(true);
+                        if (failure != null) {
+                            report(failure);
+                            return;
+                        }
+                        if (!opened || signInRequired || connection == null) {
+                            setBusy(false, "Could not reconnect. Message not sent.");
+                            return;
+                        }
+                        prompt.setMessage(AcpMessage.EMPTY);
+                        startPrompt(current, display, prepared);
+                    }));
+            return;
+        }
+        prompt.setMessage(AcpMessage.EMPTY);
+        startPrompt(current, display, prepared);
+    }
+
+    private void startPrompt(AcpMessage current, AcpMessage display, CompletableFuture<JsonArray> prepared) {
         var turn = new PromptTurn();
         promptTurn = turn;
         requestedCapability = null;
-        prompt.setMessage(AcpMessage.EMPTY);
         transcript.userPrompt(current, display);
         prompting = true;
+        progressTimer.start();
         setBusy(true, "");
         var active = connection;
         var mode = selectedMode();
@@ -881,7 +921,7 @@ final class AcpChat implements Disposable, AcpSession.Client {
                         var params = object("sessionId", sessionId);
                         params.add("prompt", content);
                         var pending = active.request("session/prompt", params);
-                        turn.sent = true;
+                        turn.sentAt = System.nanoTime();
                         return pending;
                     }
                 }, AppExecutorUtil.getAppExecutorService())).whenComplete((result, failure) -> {
@@ -889,7 +929,9 @@ final class AcpChat implements Disposable, AcpSession.Client {
                         turn.finished = true;
                     }
                     onEdt(() -> {
+                        progressTimer.stop();
                         prompting = false;
+                        if (turn.sentAt != 0) lastPromptFinished = System.currentTimeMillis();
                         var reason = string(result, "stopReason");
                         var sessionFailure = sessionFailure(result);
                         var rewindCursor = string(object(result, "_meta"), "codexAcpRewindCursorId");
@@ -901,13 +943,22 @@ final class AcpChat implements Disposable, AcpSession.Client {
                         }
                         oneTurnContextUsed = contextProfile != null && contextProfile.oneTurn();
                         transcript.finishTurn(heading, rewindCursor);
+                        if (turn.retryRequested && failure == null && sessionFailure == null &&
+                                "cancelled".equals(reason) && turn.activity.isEmpty() &&
+                                !rewindCursor.isBlank() && rewindCursor.equals(turn.retryCursor) &&
+                                opened && !signInRequired && active == connection) {
+                            retryInterruptedPrompt(rewindCursor, current, display, prepared);
+                            return;
+                        }
                         if (failure != null) {
                             report(failure);
                         } else {
                             showSessionFailure(sessionFailure);
                             var notice = switch (reason) {
                                 case "end_turn" -> "";
-                                case "cancelled" -> "Response stopped.";
+                                case "cancelled" -> turn.retryRequested
+                                        ? "Response stopped. Could not safely retry, so nothing was resent."
+                                        : "Response stopped.";
                                 default -> reason.replace('_', ' ');
                             };
                             setBusy(false, notice);
@@ -923,6 +974,32 @@ final class AcpChat implements Disposable, AcpSession.Client {
                         }
                     });
                 });
+    }
+
+    private void retryWaitingPrompt() {
+        var turn = promptTurn;
+        if (!prompting || turn == null || !turn.waitingTooLong() || turn.retryCursor.isBlank() ||
+                approvals.component().isVisible() || signInRequired) return;
+        turn.retryRequested = true;
+        stopPrompt();
+    }
+
+    private void retryInterruptedPrompt(String cursor, AcpMessage current, AcpMessage display,
+                                        CompletableFuture<JsonArray> prepared) {
+        setBusy(true, "Reconnecting before retry…");
+        // Reverting this one unanswered turn reopens the Codex thread, just like manual rollback.
+        // Reuse the exact payload (including prepared media) and leave any new draft untouched.
+        connection.request("_codex_acp/retry_rewind", object("sessionId", sessionId, "cursorId", cursor))
+                .whenComplete((result, failure) -> onEdt(() -> {
+                    if (failure != null) {
+                        report(failure);
+                    } else if (!result.has("rewound") || !result.get("rewound").getAsBoolean()) {
+                        setBusy(false, "Could not rewind the interrupted request. Nothing was resent.");
+                    } else {
+                        transcript.rewindTo(cursor);
+                        startPrompt(current, display, prepared);
+                    }
+                }));
     }
 
     private void applyRequestedCapability() {
@@ -948,7 +1025,7 @@ final class AcpChat implements Disposable, AcpSession.Client {
         var id = sessionId;
         AppExecutorUtil.getAppExecutorService().execute(() -> {
             synchronized (turn) {
-                if (turn.sent && !turn.finished && active != null && !id.isBlank()) {
+                if (turn.sentAt != 0 && !turn.finished && active != null && !id.isBlank()) {
                     active.notify("session/cancel", object("sessionId", id));
                 }
             }
@@ -1727,6 +1804,33 @@ final class AcpChat implements Disposable, AcpSession.Client {
         }
     }
 
+    private void observePromptUpdate(JsonObject update) {
+        var turn = promptTurn;
+        if (!prompting || turn == null || turn.sentAt == 0) return;
+        var meta = object(update, "_meta");
+        var stage = switch (string(update, "sessionUpdate")) {
+            case "cursor_update" -> {
+                if (meta != null && new JsonPrimitive(true).equals(meta.get("codexAcpCanRetry"))) {
+                    turn.retryCursor = string(update, "cursorId");
+                }
+                yield "";
+            }
+            case "session_info_update" -> meta != null && meta.has("codexAcpModelOutput") ? "Working" : "";
+            case "agent_message_chunk" -> "Responding";
+            case "agent_thought_chunk" -> "Thinking";
+            case "plan" -> "Planning";
+            case "tool_call", "tool_call_update" -> switch (string(update, "status")) {
+                case "completed", "failed" -> "Working";
+                default -> "Using tools";
+            };
+            default -> "";
+        };
+        if (!stage.isEmpty() && !stage.equals(turn.activity)) {
+            turn.activity = stage;
+            updateWorkingIndicator();
+        }
+    }
+
     @Override public void update(JsonObject params) {
         var update = object(params, "update");
         if (update == null) {
@@ -1737,6 +1841,7 @@ final class AcpChat implements Disposable, AcpSession.Client {
             if (!sessionId.isBlank() && !sessionId.equals(id) && !id.startsWith(sessionId + ":")) {
                 return;
             }
+            observePromptUpdate(update);
             switch (string(update, "sessionUpdate")) {
                 case "agent_message_chunk" -> {
                     if (prompting && promptTurn != null && sessionId.equals(id)) {
@@ -1790,6 +1895,12 @@ final class AcpChat implements Disposable, AcpSession.Client {
     }
 
     @Override public CompletableFuture<JsonObject> request(String method, JsonObject params) {
+        onEdt(() -> {
+            if (prompting && promptTurn != null) {
+                promptTurn.activity = "Working";
+                updateWorkingIndicator();
+            }
+        });
         return approvals.request(method, params);
     }
 
@@ -1799,6 +1910,7 @@ final class AcpChat implements Disposable, AcpSession.Client {
             opened = false;
             writer = false;
             prompting = false;
+            progressTimer.stop();
             approvals.close();
             report(failure);
         });
@@ -1863,7 +1975,17 @@ final class AcpChat implements Disposable, AcpSession.Client {
     }
 
     private void updateWorkingIndicator() {
-        transcript.setWorking(prompting && busy && !approvals.component().isVisible());
+        var turn = promptTurn;
+        if (!prompting || !busy || turn == null || turn.cancelled || approvals.component().isVisible()) {
+            transcript.setWorking("", false);
+            return;
+        }
+        var seconds = TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - turn.started);
+        var slow = turn.waitingTooLong();
+        var stage = !turn.activity.isEmpty() ? turn.activity : turn.sentAt == 0 ? "Preparing request"
+                : slow ? "Still waiting for the first response" : "Waiting for response";
+        var elapsed = String.format(java.util.Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60);
+        transcript.setWorking(stage + " · " + elapsed, slow && !turn.retryCursor.isBlank() && !signInRequired);
     }
 
     private void refreshSlashCommands() {
@@ -1880,6 +2002,7 @@ final class AcpChat implements Disposable, AcpSession.Client {
 
     @Override public void dispose() {
         disposed = true;
+        progressTimer.stop();
         if (videoPreparation != null) videoPreparation.cancel();
         if (recording != null) finishRecording(true);
         if (screenshotEditor != null) screenshotEditor.close();

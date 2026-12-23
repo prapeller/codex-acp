@@ -30,9 +30,10 @@ final class AcpScreenshotEditor {
         }
     }
 
-    record Screen(GraphicsConfiguration configuration, BufferedImage image) {
-        Rectangle bounds() {
-            return configuration.getBounds();
+    record Screen(GraphicsConfiguration configuration, BufferedImage image, Rectangle bounds) {
+        Point toDesktop(Point point) {
+            Rectangle awt = configuration.getBounds();
+            return new Point(point.x - awt.x + bounds.x, point.y - awt.y + bounds.y);
         }
     }
 
@@ -101,9 +102,15 @@ final class AcpScreenshotEditor {
         var screens = new ArrayList<Screen>();
         for (GraphicsDevice device : GraphicsEnvironment.getLocalGraphicsEnvironment().getScreenDevices()) {
             var configuration = device.getDefaultConfiguration();
-            try (var display = new AcpVideo.Display(device, configuration.getBounds(), video)) {
-                screens.add(new Screen(configuration, display.frame()));
+            Rectangle bounds = new Rectangle(configuration.getBounds());
+            if (!video && AcpVideo.isX11()) {
+                // X11 reports monitor origins in framebuffer pixels but sizes in AWT units.
+                // Keep the windows in AWT coordinates and join the stills in logical units.
+                var transform = configuration.getDefaultTransform();
+                bounds.setLocation((int) Math.round(bounds.x / transform.getScaleX()),
+                        (int) Math.round(bounds.y / transform.getScaleY()));
             }
+            screens.add(new Screen(configuration, AcpVideo.snapshot(device, video), bounds));
         }
         return screens;
     }
@@ -327,7 +334,7 @@ final class AcpScreenshotEditor {
         }
         Point pointer = MouseInfo.getPointerInfo().getLocation();
         for (Surface surface : surfaces) {
-            if (surface.screen.bounds().contains(pointer)) surface.window.requestFocus();
+            if (surface.screen.configuration.getBounds().contains(pointer)) surface.window.requestFocus();
         }
     }
 
@@ -362,7 +369,7 @@ final class AcpScreenshotEditor {
             });
             window.setAlwaysOnTop(true);
             window.setContentPane(this);
-            window.setBounds(screen.bounds());
+            window.setBounds(screen.configuration.getBounds());
             window.addComponentListener(new ComponentAdapter() {
                 @Override public void componentMoved(ComponentEvent event) {
                     if (!closed && isShowing()) refresh();
@@ -378,24 +385,25 @@ final class AcpScreenshotEditor {
             });
             var mouse = new MouseAdapter() {
                 @Override public void mouseMoved(MouseEvent event) {
-                    updateCursor(event.getLocationOnScreen());
+                    updateCursor(desktopPoint(event));
                 }
 
                 @Override public void mousePressed(MouseEvent event) {
                     if (SwingUtilities.isLeftMouseButton(event)) {
                         requestFocusInWindow();
-                        begin(event.getLocationOnScreen());
+                        begin(desktopPoint(event));
                     }
                 }
 
                 @Override public void mouseDragged(MouseEvent event) {
-                    drag(event.getLocationOnScreen(), event.isShiftDown());
+                    drag(desktopPoint(event), event.isShiftDown());
                 }
 
                 @Override public void mouseReleased(MouseEvent event) {
                     if (SwingUtilities.isLeftMouseButton(event) && anchor != null) {
-                        end(event.getLocationOnScreen(), event.isShiftDown());
-                        updateCursor(event.getLocationOnScreen());
+                        Point point = desktopPoint(event);
+                        end(point, event.isShiftDown());
+                        updateCursor(point);
                     }
                 }
             };
@@ -410,6 +418,15 @@ final class AcpScreenshotEditor {
             bind(KeyEvent.VK_Z, menu, "undo", AcpScreenshotEditor.this::undo);
             bind(KeyEvent.VK_Y, menu, "redo", AcpScreenshotEditor.this::redo);
             bind(KeyEvent.VK_Z, menu | InputEvent.SHIFT_DOWN_MASK, "redo", AcpScreenshotEditor.this::redo);
+        }
+
+        private Point desktopPoint(MouseEvent event) {
+            Point location = event.getLocationOnScreen();
+            // Drag events stay on the original surface even after crossing to another monitor.
+            for (Screen target : screens) {
+                if (target.configuration.getBounds().contains(location)) return target.toDesktop(location);
+            }
+            return screen.toDesktop(location);
         }
 
         private void updateCursor(Point point) {
@@ -440,7 +457,7 @@ final class AcpScreenshotEditor {
 
         private Rectangle desktopBounds() {
             if (!isShowing()) return screen.bounds();
-            return new Rectangle(getLocationOnScreen(), getSize()).intersection(screen.bounds());
+            return new Rectangle(screen.toDesktop(getLocationOnScreen()), getSize()).intersection(screen.bounds());
         }
 
         @Override protected void paintComponent(Graphics graphics) {
@@ -449,7 +466,7 @@ final class AcpScreenshotEditor {
             Rectangle bounds = screen.bounds();
             try {
                 // A window manager may inset the overlay to leave space for the desktop panels.
-                Point origin = isShowing() ? getLocationOnScreen() : bounds.getLocation();
+                Point origin = isShowing() ? screen.toDesktop(getLocationOnScreen()) : bounds.getLocation();
                 view.translate(-origin.x, -origin.y);
                 view.drawImage(screen.image, bounds.x, bounds.y, bounds.width, bounds.height, null);
                 view.setColor(new Color(0, 0, 0, 166));

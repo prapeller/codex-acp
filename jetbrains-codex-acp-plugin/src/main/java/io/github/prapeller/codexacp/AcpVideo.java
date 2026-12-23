@@ -51,22 +51,44 @@ final class AcpVideo {
         return name.toLowerCase(Locale.ROOT).endsWith(".mp4");
     }
 
-    static final class Display implements AutoCloseable {
+    static boolean isX11() {
+        String display = System.getenv("DISPLAY");
+        return "Linux".equals(System.getProperty("os.name")) && display != null && !display.isBlank()
+                && "x11".equalsIgnoreCase(System.getenv("XDG_SESSION_TYPE"));
+    }
+
+    static BufferedImage snapshot(GraphicsDevice device, boolean video) throws IOException, AWTException {
+        var bounds = device.getDefaultConfiguration().getBounds();
+        // Robot can return a partially black frame on fractionally scaled X11 desktops.
+        if (isX11() && (video || AcpVideoTools.available())) {
+            try (var display = new Display(device, bounds, true)) {
+                return display.frame();
+            } catch (IOException failure) {
+                // Recording needs x11grab, but ordinary screenshots can still use AWT.
+                if (video) throw failure;
+            }
+        }
+        return robotFrame(new Robot(device), bounds);
+    }
+
+    private static BufferedImage robotFrame(Robot robot, Rectangle bounds) {
+        return (BufferedImage) robot.createMultiResolutionScreenCapture(bounds).getResolutionVariants().getLast();
+    }
+
+    private static final class Display implements AutoCloseable {
         private final Rectangle bounds;
         private final double scale;
         private final Robot robot;
         private final Process grabber;
         private final BufferedImage image;
 
-        Display(GraphicsDevice device, Rectangle bounds, boolean video) throws IOException, AWTException {
+        Display(GraphicsDevice device, Rectangle bounds, boolean singleFrame) throws IOException, AWTException {
             this.bounds = bounds;
             var config = device.getDefaultConfiguration();
             var transform = config.getDefaultTransform();
             double sx = transform.getScaleX(), sy = transform.getScaleY();
             scale = Math.max(sx, sy);
-            String display = System.getenv("DISPLAY");
-            if (!video || !"Linux".equals(System.getProperty("os.name")) || display == null || display.isBlank()
-                    || !"x11".equalsIgnoreCase(System.getenv("XDG_SESSION_TYPE"))) {
+            if (!isX11()) {
                 robot = new Robot(device);
                 grabber = null;
                 image = null;
@@ -81,16 +103,18 @@ final class AcpVideo {
             int width = (int) Math.round(bounds.width * sx);
             int height = (int) Math.round(bounds.height * sy);
             image = new BufferedImage(width, height, BufferedImage.TYPE_3BYTE_BGR);
-            grabber = process("ffmpeg", "-nostdin", "-f", "x11grab", "-draw_mouse", "0",
+            var command = process("ffmpeg", "-nostdin", "-f", "x11grab", "-draw_mouse", "0",
                     "-framerate", Integer.toString(FPS), "-video_size", width + "x" + height,
-                    "-i", display + "+" + x + "," + y, "-threads", "1", "-pix_fmt", "bgr24",
-                    "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1")
-                    .redirectError(ProcessBuilder.Redirect.INHERIT).start();
+                    "-i", System.getenv("DISPLAY") + "+" + x + "," + y, "-threads", "1", "-pix_fmt", "bgr24",
+                    "-fps_mode", "passthrough");
+            if (singleFrame) command.command().addAll(List.of("-frames:v", "1"));
+            command.command().addAll(List.of("-f", "rawvideo", "pipe:1"));
+            grabber = command.redirectError(ProcessBuilder.Redirect.INHERIT).start();
         }
 
         BufferedImage frame() throws IOException {
             if (robot != null) {
-                return (BufferedImage) robot.createMultiResolutionScreenCapture(bounds).getResolutionVariants().getLast();
+                return robotFrame(robot, bounds);
             }
             byte[] pixels = ((DataBufferByte) image.getRaster().getDataBuffer()).getData();
             var timeout = com.intellij.util.concurrency.AppExecutorUtil.getAppScheduledExecutorService()
@@ -121,7 +145,7 @@ final class AcpVideo {
                 var configuration = device.getDefaultConfiguration();
                 Rectangle overlap = region.intersection(configuration.getBounds());
                 if (overlap.isEmpty()) continue;
-                displays.add(new Display(device, overlap, true));
+                displays.add(new Display(device, overlap, false));
             }
             if (displays.isEmpty()) throw new IOException("The recording area is outside the desktop.");
             double scale = Math.min(MAX_SIDE / (double) Math.max(region.width, region.height),

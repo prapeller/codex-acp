@@ -1122,10 +1122,11 @@ function patchBridge(source) {
   }
   if (usesJetBrainsPlugin) {
     // ACP 2.13 reads the workspace after constructing the config. Newer versions read it first.
-    const workspaceSessionConfig = /^    const (configWithWorkspaceRoots|config2) = ([^;]+);\n(    const \{ effectiveConfig,[^\n]*\n)?(    if \(mcpServers\.length === 0\) \{\n      return \{ config: \1, skippedMcpServers: \[\], \.\.\.permissionProfileMetadata \};)$/gm;
-    source = replaceOnce(source, workspaceSessionConfig, ([, configName, initializer, workspaceRead, earlyReturn]) =>
-      `    const originalWorkspaceConfig = ${initializer};\n${workspaceRead ?? ''}` +
-      `    const ${configName} = jetBrainsSettings.configureSessionContext(originalWorkspaceConfig, effectiveConfig?.config ?? {}, Boolean(jetBrainsOllamaRouting));\n${earlyReturn}`);
+    // ACP 2.17 also builds workspace metadata before the MCP server check.
+    const workspaceSessionConfig = /^    const (configWithWorkspaceRoots|config2) = ([^;]+);\n(    const \{ effectiveConfig,[^\n]*\n)?(?=    (?:if \(mcpServers\.length === 0\) \{|const metadata = \{\n      \.\.\.permissionProfileMetadata,))/gm;
+    source = replaceOnce(source, workspaceSessionConfig, ([, configName, initializer, workspaceRead = '']) =>
+      `    const originalWorkspaceConfig = ${initializer};\n${workspaceRead}` +
+      `    const ${configName} = jetBrainsSettings.configureSessionContext(originalWorkspaceConfig, effectiveConfig?.config ?? {}, Boolean(jetBrainsOllamaRouting));\n`);
     // A resumed thread can replay the previous developer message even after a config change.
     source = replaceOnce(source, '    return await this.sendRequest({ method: "thread/resume", params });',
       `    const refresh = jetBrainsSettings.refreshThread === params.threadId && jetBrainsSettings.contextProfile;
@@ -1266,16 +1267,26 @@ ${signature.replace('startFacts', 'startCommandFacts')}`);
       `    if (turnId === void 0) return null;
     const cursor = turnStartCursor(turnId, item, updates);
     return cursor !== null && turnId === this.firstTurnId ? { ...cursor, capabilities: {} } : cursor;`);
-    source = replaceOnce(source, '      rewindable: false,', '      rewindable: isRewindableThread(read.thread),');
+    source = replaceOnce(source, '      rewindable: false,',
+      '      rewindable: !read.thread.ephemeral && read.thread.historyMode === "paginated",');
     const rewindCapability = /^  (supports(?:Air)?SessionRewind)\(\) \{$/m.exec(source);
     if (!rewindCapability) {
       throw new Error('Installed codex-acp has no compatible session rewind capability');
     }
     const supportsRewind = `this.${rewindCapability[1]}()`;
+    // Reasoning and tool generation can start well before the first visible ACP chunk.
+    const observedOutput = '      this.sessionState.promptTokenUsage?.observeModelOutput();';
+    source = replaceOnce(source, observedOutput, observedOutput + `
+      if (this.session.protocolVersion === 1 && this.jetBrainsOutputTurn !== notification.params.turnId) {
+        this.jetBrainsOutputTurn = notification.params.turnId;
+        await this.session.update({
+          sessionUpdate: "session_info_update", _meta: { codexAcpModelOutput: true }
+        });
+      }`);
     source = replaceOnce(source,
-      '    if (cursor !== null && clientSupportsCursors(this.clientCapabilities)) {',
-      `    if (cursor !== null && (cursor.capabilities.fork || sessionState.rewindable && ${supportsRewind})
-        && clientSupportsCursors(this.clientCapabilities)) {`);
+      /^    if \(cursor !== null && (clientSupportsCursors\(this\.clientCapabilities\)|this\.canPublishCursors\(sessionState\))\) \{$/gm,
+      ([, canPublish]) => `    if (cursor !== null && (cursor.capabilities.fork || sessionState.rewindable && ${supportsRewind})
+        && ${canPublish}) {`);
     source = replaceOnce(source,
       '  cursorForClient(cursor, sessionState) {',
       `  cursorForClient(cursor, sessionState) {
@@ -1297,16 +1308,21 @@ ${signature.replace('startFacts', 'startCommandFacts')}`);
       source = replaceOnce(source, '      const response = await ' + promptCall + ';', promptResult);
     }
     source = replaceOnce(source,
-      '            const cursor = sessionState.hasTurn && !adopted;',
-      `            const firstTurn = !sessionState.hasTurn;
-            const canRewind = !adopted && sessionState.rewindable && ${supportsRewind};
-            const cursor = !adopted && (!firstTurn || canRewind);
+      /^            const cursor = sessionState\.hasTurn && !adopted( && this\.canPublishCursors\(sessionState\))?;$/gm,
+      ([, publishGuard = '']) => `            const firstTurn = !sessionState.hasTurn;
+            const canPublishCursor = !adopted${publishGuard};
+            const canRewind = canPublishCursor && sessionState.rewindable && ${supportsRewind};
+            const cursor = canPublishCursor && (!firstTurn || canRewind);
             if (canRewind && promptRewind) promptRewind.cursorId = cursorIdForTurn(turnId);`);
-    source = replaceOnce(source, `            if (cursor && liveCursorAnchor !== null && this.protocolVersion === 1) {
-              const cursorUpdate = forkCursorUpdate(turnId, liveCursorAnchor);`,
-      `            if (cursor && (liveCursorAnchor !== null || canRewind) && this.protocolVersion === 1) {
-              const cursorUpdate = forkCursorUpdate(turnId, firstTurn ? null : liveCursorAnchor);
-              if (firstTurn) cursorUpdate.capabilities = {};`);
+    source = replaceOnce(source,
+      /^            if \(cursor && (liveCursorAnchor !== null|liveCursorBefore) && this\.protocolVersion === 1\) \{\n              const cursorUpdate = forkCursorUpdate\(turnId, (liveCursorAnchor|afterEntity\(liveCursorBefore\))\);$/gm,
+      ([, hasAnchor, anchor]) => `            if (cursor && (${hasAnchor} || canRewind) && this.protocolVersion === 1) {
+              const cursorAnchor = !firstTurn && ${hasAnchor} ? ${anchor} : null;
+              const cursorUpdate = forkCursorUpdate(turnId, cursorAnchor);
+              if (canRewind && !pending && !jetBrainsOllamaRouting) {
+                cursorUpdate._meta = { ...cursorUpdate._meta, codexAcpCanRetry: true };
+              }
+              if (cursorAnchor === null) cursorUpdate.capabilities = {};`);
     source = replaceOnce(source,
       'async function resolveCursorTurn(cursorId, threadId, codexClient, historyUpdates) {',
       'async function resolveCursorTurn(cursorId, threadId, codexClient, historyUpdates, allowFirstTurn) {');
@@ -1330,6 +1346,16 @@ ${signature.replace('startFacts', 'startCommandFacts')}`);
       '      resolveCursorTurn: (cursorId) => this.resolveSessionCursorTurn(sessionId, cursorId),',
       `      resolveCursorTurn: async (cursorId) => {
         const target = await this.resolveSessionCursorTurn(sessionId, cursorId, true);
+        if (params.jetBrainsRetry) {
+          // Check under the rewind reservation. A late tool call or another turn must never be replayed.
+          const { data: [last] } = await this.codexAcpClient.appServerClient.threadTurnsList({
+            threadId: sessionId, limit: 1, sortDirection: "desc", itemsView: "full"
+          });
+          if (!last || last.id !== target.turnId || last.status !== "interrupted" ||
+              last.items.length !== 1 || last.items[0].type !== "userMessage") {
+            throw RequestError.invalidRequest(void 0, "The last turn is no longer an unanswered, interrupted message. Nothing was resent.");
+          }
+        }
         remainingTurns = target.previousTurnId !== void 0;
         return target;
       },`);
@@ -1337,7 +1363,41 @@ ${signature.replace('startFacts', 'startCommandFacts')}`);
       /^        (?:const \w+ = )?this\.clientDelivery\.entities\.rewind\(sessionId, cursorId\);$/gm,
       ([line]) => line + '\n        sessionState.hasTurn = remainingTurns;');
 
-    source = replaceOnce(source, `  createAvailableCommands(client) {`, `  async jetBrainsReadSettings({ cwd }) {
+    // Before ACP 2.16 the guarded unload/resume path was only used for instruction changes.
+    if (source.includes('  async resumeThreadWithInstructions(')) {
+      source = replaceOnce(source, '    if (!changesSystemPrompt(request, previous)) return this.resumeThread(params);',
+        '    if (!request.jetBrainsRefresh && !changesSystemPrompt(request, previous)) return this.resumeThread(params);');
+    }
+    source = replaceOnce(source, `  createAvailableCommands(client) {`, `  async jetBrainsRefresh({ sessionId }) {
+    const state = this.sessions.get(sessionId);
+    if (jetBrainsOllamaRouting || !state?.hasTurn || this.hasTurnWork(sessionId) ||
+        state.subagents.hasOutstanding() || jetBrainsPendingResumes.get(this)?.has(sessionId)) return {};
+    await this.ensureSessionReady(state);
+    const client = this.codexAcpClient;
+    return await this.runWithProcessCheck(async () => {
+      const server = client.appServerClient;
+      const { thread } = await server.threadRead({ threadId: sessionId });
+      if (!thread.path || thread.status.type !== "idle" || await hasBackgroundTerminals(server, sessionId) ||
+          this.sessions.get(sessionId) !== state || this.hasTurnWork(sessionId) || state.subagents.hasOutstanding()) return {};
+      // Keep ACP's live options, cursors and handlers. session/close would terminate background work.
+      const request = { sessionId, cwd: state.cwd, additionalDirectories: state.additionalDirectories,
+        mcpServers: state.mcpServers, jetBrainsRefresh: true };
+      if (client.restoreSession) {
+        await client.restoreSession(request, undefined, { instructions: state.instructions, reload: "connection" });
+      } else {
+        await client.resumeSession(request, undefined, state.instructions, this.liveSessionOptions(state));
+      }
+      if (client.getCollaborationMode(sessionId) !== state.collaborationMode) {
+        await client.setCollaborationMode(sessionId, state.collaborationMode, state.currentModelId);
+      }
+      return {};
+    }, client);
+  }
+  async jetBrainsRetryRewind(params) {
+    const rewind = this.airRewindSession ?? this.rewindSession;
+    return await rewind.call(this, { ...params, jetBrainsRetry: true });
+  }
+  async jetBrainsReadSettings({ cwd }) {
     if (this.providerUpdate !== null) await this.waitForProviderUpdate();
     await this.ensureAppServer();
     const client = this.codexAcpClient.appServerClient;
@@ -1497,6 +1557,8 @@ ${signature.replace('startFacts', 'startCommandFacts')}`);
   createAvailableCommands(client) {`);
     const route = '.onRequest(methods.agent.logout, (ctx) => getAgent().logout(ctx.params))';
     source = replaceOnce(source, route, route +
+      '.onRequest("_codex_acp/refresh", external_exports.object({ sessionId: external_exports.string() }), (ctx) => getAgent().jetBrainsRefresh(ctx.params))' +
+      '.onRequest("_codex_acp/retry_rewind", external_exports.object({ sessionId: external_exports.string(), cursorId: external_exports.string() }), (ctx) => getAgent().jetBrainsRetryRewind(ctx.params))' +
       '.onRequest("_codex_acp/status", external_exports.object({ sessionId: external_exports.string().optional(), cwd: external_exports.string().optional(), provider: external_exports.string().optional(), model: external_exports.string().optional() }), (ctx) => getAgent().jetBrainsPluginStatus(ctx.params))' +
       '.onRequest("_codex_acp/cli_session_saved", external_exports.object({ sessionId: external_exports.string() }), (ctx) => getAgent().jetBrainsCliSessionSaved(ctx.params.sessionId))' +
       '.onRequest("_codex_acp/settings_read", external_exports.object({ cwd: external_exports.string() }), (ctx) => getAgent().jetBrainsReadSettings(ctx.params))' +
@@ -1589,8 +1651,8 @@ ${resume.replaceAll('this.resumeSessionOnce(params)', 'this.resumeSessionOnce(pa
       await new ACPSessionConnection(this.connection, params.sessionId).update(createAgentTextMessageChunk(notice));
       return { stopReason: "end_turn" };
     }`);
-    source = replaceOnce(source, `  async setSessionMode(_params) {`, `  async setSessionMode(_params) {
-    await attachJetBrainsSession(this, _params.sessionId);`);
+    source = replaceOnce(source, /^  async setSessionMode\((_params|\{ sessionId, modeId \})\) \{$/gm,
+      ([signature, params]) => `${signature}\n    await attachJetBrainsSession(this, ${params === '_params' ? '_params.sessionId' : 'sessionId'});`);
     source = replaceOnce(source, `  async setSessionConfigOption(params) {`, `  async setSessionConfigOption(params) {
     await attachJetBrainsSession(this, params.sessionId);`);
     source = replaceOnce(source, `  async unstable_setSessionModel(params) {`, `  async unstable_setSessionModel(params) {

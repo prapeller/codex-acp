@@ -2,22 +2,28 @@
 
 Chat with Codex in a dedicated JetBrains tool window through the Agent Client Protocol (ACP). Use OpenAI or an Ollama server, review file changes in the IDE, and continue the same conversation in the embedded Codex CLI.
 
-## What's new in 0.0.3
+## What's new in 0.0.4
 
-- **Provider context and permissions.** Configure separate global profiles for OpenAI and Ollama. Choose project instructions, tools, MCP access, and per-mode instructions for apply_patch, shell confirmation, and web search confirmation. Allow MCP by server or individual tool. Grant a requested capability from the composer for the next turn. Set the context window, automatic compaction threshold, and input-token warning separately. Apply changes to reconnect the matching idle chat while preserving history and the draft.
-- **Model request journal.** Opt in to recording outgoing requests and incoming responses, including background calls and context compaction. Inspect request purpose, status, model, input, output, cached input, and estimated token cost. View totals and reasoning tokens when reported. Browse paginated bodies, raw formatting, field and context sizes, and tool schemas. Open the latest request as JSON or compare applied and edited context against the same capture without sending another request.
-- **Screen recording and video analysis.** Record a screen region for up to five minutes with optional microphone audio, then attach the MP4 or save it to disk. OpenAI and Ollama can analyze timestamped frames with image-capable models. Audio transcription uses the existing ChatGPT sign-in, and sent messages show clickable frames and the transcript. The plugin offers to install FFmpeg and FFprobe on first use and supports bundling them for offline installation.
-- **Screenshots and annotations.** Capture and crop a screen region from the composer. Add arrows, shapes, or text, or pixelate part of the image. Attach the result, copy it to the clipboard, or save it as PNG.
-- **Settings and effective configuration.** Open the gear beside Open in Codex CLI to reach ACP, Codex, Context, and Requests. Choose the settings language from the title bar and maximize, restore, or close the window. It stays above the IDE when you click elsewhere. Browse effective Codex configuration, setting origins, feature flags, managed requirements, and session overrides. Open source files and edit supported values in user config. Higher-priority settings can override user config.
-- **Chat controls and history.** Use the chat toolbar for provider, model, reasoning, permissions, collaboration mode, and speed where supported. Switching providers in an existing chat forks the conversation. Control model-generated chat titles and next-message suggestions independently. With title generation disabled, the first message supplies the title. Archive, restore, or delete conversations from the history list. Long messages wrap in the transcript, sending scrolls to the latest turn, and controls and status indicators have updated tooltips.
-- **Provider diagnostics and recording retention.** For Ollama, inspect the proxy JSON and compare the selected model with the one Codex requested. Recording starts when applied and stays in memory. For OpenAI, Apply reconnects the current idle chat. Temporary trace files can include the outgoing request, prepared prompt, and WebSocket warmup context when captured. Closing the connection removes its temporary files. Recording is off by default, starts with an empty journal, and shows up to 100 requests per connection subject to capture limits. Captured bodies can contain instructions, conversation history, files, attachments, and tool data.
+- **ACP 2.17.0 compatibility.** Install adapter 2.17.0 from the **ACP** version menu.
+- **Request progress and retry.** The chat shows the current stage and elapsed time. Eligible OpenAI requests offer **Reconnect and retry** after 45 seconds without model or tool activity.
+- **Idle OpenAI chats.** When you send the next message after 15 minutes of inactivity, the plugin refreshes an eligible saved conversation before sending.
+- **Screenshots on Linux X11.** Region selection and cropping handle fractional display scaling across monitors. Screenshots can use FFmpeg's X11 capture to avoid partial black frames.
 
 ## Chat and attachments
 
 - Start with **New Chat** or reopen a saved conversation. Responses stream in Markdown alongside plans, tool activity, and command output when the agent supplies them. Stop an active response from the composer or use **Jump to latest message** to return to the bottom of the transcript.
+- The progress indicator shows elapsed time and stages such as **Preparing request**, **Waiting for response**, **Thinking**, and **Using tools**. After 15 minutes of inactivity in an open, saved OpenAI chat, the plugin refreshes the idle session before sending the next message. It skips the refresh while subagents or background terminals are running and keeps the draft if the refresh fails.
+- For OpenAI requests that support rollback, **Reconnect and retry** appears after 45 seconds of waiting for the first response. Clicking it stops the request. The plugin resends the original message and attachments only if the interrupted turn is still the last turn and contains no model or tool activity. A new draft stays in the composer.
 - Attach or paste files and images. Click an image attachment to open it and hover over its label for the full name. Image input requires a model that supports it. Click file references to open the cited location in the editor and reveal the file in the Project view.
 - Type `/` for available slash commands. Press **Enter** to send and **Shift+Enter** for a new line. Drag the handle above the composer to resize it.
 - On Windows, macOS, and Linux, use the microphone button for voice dictation. Right-click it to pick a language or enable auto-detection. Dictation uses the system microphone through Java Sound and requires a ChatGPT sign-in in Codex. The plugin sends the recording to ChatGPT and inserts the transcription into the editable draft.
+
+## Screenshots and screen recording
+
+- Click the screenshot button to select and crop a screen region. Add arrows, shapes, or text, or pixelate part of the image. Attach the result, copy it to the clipboard, or save it as PNG.
+- On Linux X11, the screenshot editor accounts for fractional display scaling when selecting a region across monitors. It uses FFmpeg's X11 capture when the video tools are available and falls back to Java's screen capture if needed.
+- Click the video camera beside the screenshot button to record a screen region for up to five minutes. Turn off **Microphone** to capture the screen without audio. Click **Stop** to add the MP4 to the draft, or use **Save MP4 As…** from the attachment's context menu.
+- In both OpenAI and Ollama chats, an image-capable model can analyze timestamped frames. The plugin sends MP4 audio to ChatGPT for transcription using your Codex sign-in. Sent messages show clickable frames and the transcript when available. Frame and speech timestamps are approximate.
 
 ## Providers and session controls
 
@@ -29,7 +35,7 @@ Chat with Codex in a dedicated JetBrains tool window through the Agent Client Pr
 
 ## Settings and model requests
 
-Open the gear next to **Open in Codex CLI** in the Codex ACP toolbar.
+Open the gear next to **Open in Codex CLI** in the Codex ACP toolbar. Use the settings title bar to choose a language, maximize, restore, or close the window. The settings window stays above the IDE when you click elsewhere.
 
 - **ACP** saves preferences globally and applies them to open chats. Use the chat toolbar for model and session controls. Turn off model-generated chat titles to use the first message as the title. Turn off next-message suggestions to stop their background model requests.
 - **Codex** shows the effective configuration, its sources, available feature flags, managed requirements, and session overrides. Open a config file in the editor or update a user setting by entering its key and JSON value. Project, session, and managed overrides can take precedence.
@@ -66,7 +72,7 @@ The context window, automatic compaction threshold, and input-token warning are 
 
 - Open **Status** to see the active session, working directory, and available context and token usage. For OpenAI, the panel shows account and workspace details, usage limits and reset times when reported, and sign-in and sign-out actions. For Ollama, it shows server details, model input capabilities, and the model's reported context length when available.
 - With the JetBrains Terminal plugin enabled, choose **Open in Codex CLI** or send `/cli` to open the embedded terminal in the same **Codex ACP** tool window. The CLI resumes the saved conversation in its working folder, carries the configured Ollama model, and preserves the **Read-only** sandbox when selected. Choose **Return to Chat** or exit the terminal to reopen the conversation.
-- The plugin downloads and manages Node.js, the ACP adapter, and Codex CLI on first use. Click the **CLI** or **ACP** version button to see the installed version, check available releases, and install a newer version for new connections. If `CODEX_PATH` points to your own Codex CLI, the plugin displays that version and you update it separately.
+- The plugin downloads and manages Node.js, the ACP adapter, and Codex CLI on first use. Click the **CLI** or **ACP** version button to see the installed version, check available releases, and install a newer version for new connections. Use **ACP** to select adapter **2.17.0**. The plugin checks compatibility before activating an adapter update and keeps the active version if the update fails. If `CODEX_PATH` points to your own Codex CLI, the plugin displays that version and you update it separately.
 - When the IDE finds a compatible Codex ACP plugin update, a blue dot appears beside the **Codex ACP** title. Click it to find the update in the IDE's **Plugins** settings.
 
 ## Build and install
@@ -77,13 +83,11 @@ The plugin targets JetBrains IDE build `253.30387.1` through `253.30387.*`. Buil
 bash jetbrains-codex-acp-plugin/build.sh /path/to/jetbrains-ide
 ```
 
+In **Settings → Plugins**, choose **Install Plugin from Disk** and select `jetbrains-codex-acp-plugin/build/jetbrains-codex-acp-plugin.zip`. Then open **View → Tool Windows → Codex ACP**. The first launch prepares the runtime and prompts you to sign in to Codex when needed.
+
 On the first screen recording or MP4 analysis, Codex ACP offers to download FFmpeg and FFprobe for the current OS and architecture. The plugin verifies the download and keeps it in the IDE system directory for future use.
 
-For an offline installer, set `CODEX_ACP_MEDIA_DIR` to a directory of self-contained video tool bundles. Use subdirectories named `linux-x64`, `linux-arm64`, `macos-x64`, `macos-arm64`, `windows-x64`, or `windows-arm64`. Each bundle needs FFmpeg with H.264 and AAC encoding, FFprobe, and a `LICENSE` file with the applicable notices. Include build and source information in `SOURCE`. Use `ffmpeg.exe` and `ffprobe.exe` on Windows.
-
-Click the video camera beside the screenshot button to select a screen region and record up to 5 minutes. Turn off **Microphone** before recording if you want silent video. Click **Stop** to add the MP4 to the draft, or use **Save MP4 As…** from the attachment's context menu. In both OpenAI and Ollama chats, the plugin shows clickable frames and the transcript in the sent message. Video analysis requires a model that supports image input. For an MP4 with audio, the plugin sends the audio to ChatGPT for transcription using the existing ChatGPT sign-in. Frame and speech timestamps show minutes, seconds and hundredths of a second. Speech timing is approximate.
-
-In **Settings → Plugins**, choose **Install Plugin from Disk** and select `jetbrains-codex-acp-plugin/build/jetbrains-codex-acp-plugin.zip`. Then open **View → Tool Windows → Codex ACP**. The first launch prepares the runtime and prompts you to sign in to Codex when needed.
+To bundle video tools with the installer, set `CODEX_ACP_MEDIA_DIR` to a directory of self-contained video tool bundles before building. Use subdirectories named `linux-x64`, `linux-arm64`, `macos-x64`, `macos-arm64`, `windows-x64`, or `windows-arm64`. Each bundle needs FFmpeg with H.264 and AAC encoding, FFprobe, and a `LICENSE` file with the applicable notices. Include build and source information in `SOURCE`. Use `ffmpeg.exe` and `ffprobe.exe` on Windows.
 
 [Version history](CHANGELOG.md)
 
