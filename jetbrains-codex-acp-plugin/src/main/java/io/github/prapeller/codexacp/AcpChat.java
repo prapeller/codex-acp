@@ -53,8 +53,10 @@ import javax.swing.JScrollPane;
 import javax.swing.KeyStroke;
 import javax.swing.SwingConstants;
 import javax.swing.SwingUtilities;
+import javax.swing.TransferHandler;
 import javax.swing.event.DocumentEvent;
 import javax.swing.text.DefaultEditorKit;
+import javax.swing.text.JTextComponent;
 import java.awt.AWTEvent;
 import java.awt.BorderLayout;
 import java.awt.BasicStroke;
@@ -70,6 +72,7 @@ import java.awt.Rectangle;
 import java.awt.GraphicsEnvironment;
 import java.awt.Window;
 import java.awt.Toolkit;
+import java.awt.datatransfer.Clipboard;
 import java.awt.event.ActionEvent;
 import java.awt.event.ComponentAdapter;
 import java.awt.event.ComponentEvent;
@@ -500,6 +503,52 @@ final class AcpChat implements Disposable, AcpSession.Client {
 
         PromptField(Project project, Path directory) {
             super(project, directory, "Ask Codex…");
+            var textTransfer = getTransferHandler();
+            setTransferHandler(new TransferHandler() {
+                @Override public boolean canImport(TransferSupport support) {
+                    if (canDropAttachments(support)) {
+                        support.setDropAction(COPY);
+                        return true;
+                    }
+                    return textTransfer.canImport(support);
+                }
+
+                @Override public boolean importData(TransferSupport support) {
+                    if (canDropAttachments(support)) {
+                        try {
+                            var attachments = AcpAttachment.fromTransferable(support.getTransferable());
+                            if (attachments.stream().anyMatch(attachment -> switch (attachment) {
+                                case AcpAttachment.ImageAttachment image -> true;
+                                case AcpAttachment.LocalFile file -> AcpVideo.isMp4(file.name()) || file.isImage();
+                                case AcpAttachment.LinkedResource link -> false;
+                            })) {
+                                var location = (JTextComponent.DropLocation) support.getDropLocation();
+                                setCaretPosition(location.getIndex());
+                                insertAttachments(attachments);
+                                requestFocusInWindow();
+                                return true;
+                            }
+                        } catch (IOException failure) {
+                            LOG.debug("Could not read dropped Codex attachments", failure);
+                        }
+                    }
+                    return textTransfer.importData(support);
+                }
+
+                @Override public int getSourceActions(JComponent component) {
+                    return textTransfer.getSourceActions(component);
+                }
+
+                @Override public void exportToClipboard(JComponent component, Clipboard clipboard, int action) {
+                    textTransfer.exportToClipboard(component, clipboard, action);
+                }
+            });
+        }
+
+        private boolean canDropAttachments(TransferHandler.TransferSupport support) {
+            return isEditable() && isEnabled() && support.isDrop()
+                    && (support.getSourceDropActions() & TransferHandler.COPY) != 0
+                    && AcpAttachment.hasAttachmentFlavor(support.getDataFlavors());
         }
 
         @Override public Dimension getPreferredScrollableViewportSize() {
@@ -869,7 +918,8 @@ final class AcpChat implements Disposable, AcpSession.Client {
             } else if (failure != null) {
                 var cause = failure instanceof CompletionException wrapped ? wrapped.getCause() : failure;
                 setBusy(false, cause instanceof ChatGptDictation.SignInRequiredException
-                        ? VIDEO_SIGN_IN_NOTICE : "Could not prepare MP4. " + errorMessage(cause));
+                        ? "Sign in to ChatGPT to transcribe MP4 audio. Open an OpenAI chat and choose Status → Sign In."
+                        : "Could not prepare MP4. " + errorMessage(cause));
             } else {
                 sendPrepared(current, content.display(), CompletableFuture.completedFuture(content.prompt()));
             }

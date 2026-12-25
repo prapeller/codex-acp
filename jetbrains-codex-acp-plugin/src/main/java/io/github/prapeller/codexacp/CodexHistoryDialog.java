@@ -38,11 +38,13 @@ import javax.swing.BoxLayout;
 import javax.swing.Icon;
 import javax.swing.JButton;
 import javax.swing.JComponent;
+import javax.swing.JFileChooser;
 import javax.swing.JPanel;
 import javax.swing.JPopupMenu;
 import javax.swing.KeyStroke;
 import javax.swing.SwingUtilities;
 import javax.swing.event.DocumentEvent;
+import javax.swing.filechooser.FileNameExtensionFilter;
 import java.awt.BorderLayout;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
@@ -53,6 +55,7 @@ import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -60,6 +63,7 @@ import java.time.format.FormatStyle;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.function.BiConsumer;
 import java.util.function.BiPredicate;
@@ -516,6 +520,7 @@ final class CodexHistoryDialog extends DialogWrapper {
         var actions = new JPanel(new FlowLayout(FlowLayout.TRAILING, JBUI.scale(3), 0));
         actions.setOpaque(false);
         boolean enabled = item.matchesFilter() && !busy;
+        actions.add(iconButton(AllIcons.Actions.Download, "Export Session", enabled, () -> showExportMenu(actions, session)));
         actions.add(iconButton(session.archived() ? AllIcons.Actions.Rollback : AllIcons.FileTypes.Archive,
                 session.archived() ? "Restore" : "Archive", enabled, () -> archive(session)));
         actions.add(iconButton(AllIcons.Actions.GC, "Delete", enabled, () -> delete(session)));
@@ -861,6 +866,37 @@ final class CodexHistoryDialog extends DialogWrapper {
                         + "To continue here, Codex will try to create a branch under the current account. "
                         + "The branch will share its earlier history with the original chat.",
                 "Different Codex Account", "Fork Chat", "Cancel", Messages.getQuestionIcon()) == Messages.YES;
+    }
+
+    private void showExportMenu(JComponent anchor, CodexHistory.Session session) {
+        var menu = new JPopupMenu();
+        menu.add("TXT — Transcript").addActionListener(event -> export(session, CodexSessionExport.Format.TXT));
+        menu.add("ZIP — Full Session").addActionListener(event -> export(session, CodexSessionExport.Format.ZIP));
+        menu.show(anchor, 0, anchor.getHeight());
+    }
+
+    private void export(CodexHistory.Session session, CodexSessionExport.Format format) {
+        if (busy || isDisposed()) return;
+        var chooser = new JFileChooser();
+        chooser.setDialogTitle("Export Codex Session as " + format);
+        var extension = format.extension();
+        chooser.setFileFilter(new FileNameExtensionFilter(format + " files", extension.substring(1)));
+        chooser.setSelectedFile(Path.of("Codex - " + CodexSessionExport.safeName(session.title()) + extension).toFile());
+        if (chooser.showSaveDialog(getContentPane()) != JFileChooser.APPROVE_OPTION) return;
+
+        var selectedFile = chooser.getSelectedFile().toPath().toAbsolutePath().normalize();
+        var fileName = selectedFile.getFileName();
+        if (fileName == null) return;
+        var destination = fileName.toString().toLowerCase(Locale.ROOT).endsWith(extension) ? selectedFile
+                : selectedFile.resolveSibling(fileName + extension);
+        boolean replace = Files.exists(destination);
+        if (replace && Messages.showYesNoDialog(project, "Replace “" + destination.getFileName() + "”?",
+                "Export Codex Session", Messages.getWarningIcon()) != Messages.YES) return;
+
+        run("Exporting Codex session…", true, indicator -> {
+            CodexSessionExport.save(projectDir, session, destination, format, replace, indicator);
+            return destination.getFileName();
+        }, saved -> finish("Exported " + saved));
     }
 
     private void archive(CodexHistory.Session session) {

@@ -1,19 +1,19 @@
 <idea-plugin>
   <id>io.github.prapeller.jetbrains-codex-acp-plugin</id>
   <name>Codex ACP</name>
-  <version>0.0.4</version>
+  <version>0.0.5</version>
   <vendor url="https://github.com/prapeller/codex-acp">prapeller</vendor>
   <description><![CDATA[
     <p>Use Codex through the Agent Client Protocol (ACP) in a dedicated JetBrains tool window. Chat with OpenAI or use models served by Ollama, including Llama when installed on your Ollama server.</p>
     <ul>
-      <li><b>Chat and attachments.</b> Start or resume a chat, stop a response, and follow streaming Markdown, plans, and tool activity. Attach or paste files and images, click image attachments to preview them, open file links at the referenced line, and use slash command suggestions. Image input depends on the selected model.</li>
+      <li><b>Chat and attachments.</b> Start or resume a chat, stop a response, and follow streaming Markdown, plans, and tool activity. Attach or paste files and images, or drag images and MP4 files into the composer. Preview image attachments, open file links at the referenced line, and use slash command suggestions. Image input depends on the selected model.</li>
       <li><b>Request progress and recovery.</b> Follow the current stage and elapsed time, and use Reconnect and retry for eligible OpenAI requests that stall before the first response. Saved OpenAI chats can refresh when sending the next message after a period of inactivity.</li>
       <li><b>Screenshots and screen recording.</b> Capture and annotate a region, attach the result, copy it, or save it. Record a screen region with optional microphone audio, and attach an MP4 for frame analysis with image-capable models. Audio transcription uses ChatGPT sign-in.</li>
       <li><b>Permissions, diffs, and rollback.</b> Use Read-only to require approval for file edits and network access. Review full-file before and after diffs in the IDE before approving edits. Review command permission requests in chat, reopen diffs from Changed Files, roll back supported file edits, or rewind a turn and edit the original prompt.</li>
       <li><b>Provider and session controls.</b> Choose OpenAI or Ollama and select a model. Switch providers for a fresh draft or fork an existing conversation to carry its history to the other provider. Set Reasoning, Mode, Collaboration (Default or Plan), and Speed (Normal, Fast, or Ultrafast) as available for the session.</li>
       <li><b>Settings and model requests.</b> Open the gear next to Open in Codex CLI to adjust background requests and configure separate context profiles for OpenAI and Ollama. Inspect effective Codex configuration and feature flags. Enable local request recording to view request and response bodies, token usage, and estimated costs when available.</li>
       <li><b>Status and account.</b> Inspect the working directory, session, context, and token usage when available. For OpenAI, view account and workspace details, see usage limits, and sign in or out. For Ollama, view the server address and version, model input capabilities, and reported context length.</li>
-      <li><b>Saved history, branches, and projects.</b> Search chats by title or directory, show archived chats, see each chat's provider, and follow the branch tree. Resume, fork, rename, archive, restore, or delete chats. Create, rename, or delete Codex projects, choose their source folders, start chats in those folders, and move chats into or out of projects, including by drag and drop. Change a chat's working folder from history.</li>
+      <li><b>Saved history, branches, and projects.</b> Search chats by title or directory, show archived chats, see each chat's provider, and follow the branch tree. Resume, fork, rename, archive, restore, or delete chats, or export them as TXT or ZIP. Create, rename, or delete Codex projects, choose their source folders, start chats in those folders, and move chats into or out of projects, including by drag and drop. Change a chat's working folder from history.</li>
       <li><b>Codex CLI in the same window.</b> Use Open in Codex CLI or <code>/cli</code> with the JetBrains Terminal plugin enabled. Continue the conversation in the embedded terminal and use Return to Chat to reopen it. The CLI handoff carries the selected Ollama model and the Read-only sandbox when those settings apply.</li>
       <li><b>Voice dictation on Windows, macOS, and Linux.</b> Dictate into the prompt, choose a language or auto-detect it, and edit the transcript before sending. The plugin records from the system microphone and sends audio to ChatGPT for transcription.</li>
       <li><b>Managed runtime and updates.</b> The plugin sets up Node.js, the ACP adapter, and Codex CLI on first use. The CLI and ACP version buttons show installed versions and let you select and install newer releases for managed components. When the IDE finds a compatible plugin update, click the blue dot beside Codex ACP to open Plugins settings.</li>
@@ -22,10 +22,10 @@
   ]]></description>
   <change-notes><![CDATA[
     <ul>
-      <li><b>ACP 2.17.0 compatibility.</b> Install adapter 2.17.0 from the ACP version menu.</li>
-      <li><b>Request progress and retry.</b> The chat shows the current stage and elapsed time. Reconnect and retry appears for eligible OpenAI requests after 45 seconds without a response. The plugin resends the original message and attachments only if the interrupted turn is still last and no model or tool activity occurred.</li>
-      <li><b>Idle OpenAI chats.</b> The plugin refreshes an eligible saved conversation before sending the next message after 15 minutes of inactivity. It skips the refresh while subagents or background terminals are active.</li>
-      <li><b>Screenshots on Linux X11.</b> Selection and cropping account for fractional scaling across monitors. Screenshots use FFmpeg's X11 capture when the video tools are available, with Java screen capture as a fallback.</li>
+      <li><b>ACP 2.18.0 compatibility.</b> Install adapter 2.18.0 from the ACP version menu.</li>
+      <li><b>Session export.</b> Save a chat from Codex History as a TXT transcript or a ZIP with recorded events, session metadata, and available attachments.</li>
+      <li><b>Drag-and-drop attachments.</b> Drop images and MP4 files directly into the composer.</li>
+      <li><b>Requests journal.</b> The initial layout makes room for all table columns.</li>
     </ul>
   ]]></change-notes>
   <idea-version since-build="253.30387.1" until-build="253.30387.*"/>

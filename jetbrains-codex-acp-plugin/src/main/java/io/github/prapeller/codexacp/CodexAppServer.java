@@ -69,7 +69,7 @@ final class CodexAppServer implements AutoCloseable {
             var client = new JsonObject();
             client.addProperty("name", "codex-acp-jetbrains");
             client.addProperty("title", "Codex ACP");
-            client.addProperty("version", "0.0.4");
+            client.addProperty("version", "0.0.5");
             var capabilities = new JsonObject();
             capabilities.addProperty("experimentalApi", true);
             var params = new JsonObject();

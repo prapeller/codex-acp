@@ -1007,9 +1007,12 @@ final class AcpSettingsPopup {
         alignRight.setHorizontalAlignment(JBLabel.RIGHT);
         var alignCenter = new DefaultTableCellRenderer();
         alignCenter.setHorizontalAlignment(JBLabel.CENTER);
+        int columnsWidth = 0;
         for (var column : RequestColumn.values()) {
             var viewColumn = requestTable.getColumnModel().getColumn(column.ordinal());
-            viewColumn.setPreferredWidth(JBUI.scale(column.width));
+            int width = JBUI.scale(column.width);
+            viewColumn.setPreferredWidth(width);
+            columnsWidth += width;
             if (column.ordinal() >= RequestColumn.INPUT.ordinal()) viewColumn.setCellRenderer(alignRight);
             if (column == RequestColumn.DIRECTION) viewColumn.setCellRenderer(alignCenter);
         }
@@ -1087,7 +1090,12 @@ final class AcpSettingsPopup {
         requests.add(totalsViewport, BorderLayout.SOUTH);
         var split = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, requests, details);
         split.setContinuousLayout(true);
-        split.setDividerLocation(JBUI.scale(650));
+        var listInsets = list.getInsets();
+        var viewportBorder = list.getViewportBorder();
+        var viewportInsets = viewportBorder == null ? JBUI.emptyInsets() : viewportBorder.getBorderInsets(list);
+        int listWidth = columnsWidth + listInsets.left + listInsets.right + viewportInsets.left + viewportInsets.right
+                + list.getVerticalScrollBar().getPreferredSize().width;
+        split.setDividerLocation(split.getInsets().left + listWidth);
         split.setResizeWeight(0.35);
         updateRequestTotals();
         return panel(row(refreshRequests, clearRequests), split, requestStatus);

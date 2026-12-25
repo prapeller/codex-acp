@@ -95,7 +95,7 @@ final class AcpSession implements AutoCloseable {
     }
 
     CompletableFuture<JsonObject> initialize() {
-        var clientInfo = object("name", "jetbrains-codex-acp-plugin", "title", "JetBrains Codex ACP Plugin", "version", "0.0.4");
+        var clientInfo = object("name", "jetbrains-codex-acp-plugin", "title", "JetBrains Codex ACP Plugin", "version", "0.0.5");
         var capabilities = new JsonObject();
         var sessionCapabilities = new JsonObject();
         sessionCapabilities.add("cursors", new JsonObject());

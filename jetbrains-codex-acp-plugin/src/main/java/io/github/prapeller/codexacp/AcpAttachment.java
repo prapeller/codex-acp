@@ -80,6 +80,18 @@ sealed interface AcpAttachment {
         return ideContents == systemContents ? List.of() : fromTransferable(ideContents);
     }
 
+    static boolean hasAttachmentFlavor(DataFlavor[] flavors) {
+        if (FileCopyPasteUtil.isFileListFlavorAvailable(flavors)) {
+            return true;
+        }
+        for (var flavor : flavors) {
+            if (DataFlavor.imageFlavor.equals(flavor) || isEncodedImageFlavor(flavor)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static List<? extends AcpAttachment> fromTransferable(Transferable contents) throws IOException {
         if (contents == null) {
             return List.of();
@@ -147,6 +159,12 @@ sealed interface AcpAttachment {
         return new LinkedResource(name.isBlank() ? uri : name, uri);
     }
 
+    private static boolean isEncodedImageFlavor(DataFlavor flavor) {
+        return "image".equals(flavor.getPrimaryType())
+                && (flavor.isRepresentationClassInputStream() || flavor.getRepresentationClass() == byte[].class)
+                && ImageIO.getImageReadersByMIMEType("image/" + flavor.getSubType()).hasNext();
+    }
+
     private static BufferedImage readImage(Transferable contents) throws IOException {
         IOException failure = null;
         if (contents.isDataFlavorSupported(DataFlavor.imageFlavor)) {
@@ -159,8 +177,7 @@ sealed interface AcpAttachment {
             }
         }
         for (var flavor : contents.getTransferDataFlavors()) {
-            var type = flavor.getPrimaryType() + "/" + flavor.getSubType();
-            if (!"image".equals(flavor.getPrimaryType()) || !ImageIO.getImageReadersByMIMEType(type).hasNext()) {
+            if (!isEncodedImageFlavor(flavor)) {
                 continue;
             }
             try {
@@ -208,9 +225,22 @@ sealed interface AcpAttachment {
             return path.getFileName().toString();
         }
 
-        @Override public JsonObject content() throws IOException {
+        boolean isImage() {
+            try {
+                return imageMimeType() != null;
+            } catch (IOException ignored) {
+                return false;
+            }
+        }
+
+        private String imageMimeType() throws IOException {
             var mimeType = Files.probeContentType(path);
-            if (mimeType != null && mimeType.startsWith("image/")) {
+            return mimeType != null && mimeType.startsWith("image/") ? mimeType : null;
+        }
+
+        @Override public JsonObject content() throws IOException {
+            var mimeType = imageMimeType();
+            if (mimeType != null) {
                 return imageContent(mimeType, Files.readAllBytes(path));
             }
             return object("type", "resource_link", "uri", path.toUri().toString(), "name", name());

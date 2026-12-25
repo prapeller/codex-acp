@@ -261,7 +261,8 @@ class AcpMessagePane extends JTextPane {
     }
 
     private static Icon icon(AcpAttachment attachment) {
-        if (attachment instanceof AcpAttachment.ImageAttachment) {
+        if (attachment instanceof AcpAttachment.ImageAttachment
+                || (attachment instanceof AcpAttachment.LocalFile file && file.isImage())) {
             return AllIcons.FileTypes.Image;
         }
         var icon = FileTypeManager.getInstance().getFileTypeByFileName(attachment.name()).getIcon();

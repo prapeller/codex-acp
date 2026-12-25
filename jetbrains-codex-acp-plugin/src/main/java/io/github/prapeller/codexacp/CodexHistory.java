@@ -359,6 +359,85 @@ final class CodexHistory {
         return message != null && message.contains("created with a different ChatGPT account or workspace");
     }
 
+    @FunctionalInterface
+    interface SavedTurnConsumer {
+        void accept(JsonObject turn) throws IOException;
+    }
+
+    static JsonObject readSavedTurns(Path projectDir, Session session, ProgressIndicator indicator,
+                                    SavedTurnConsumer consumer) throws IOException {
+        indicator.checkCanceled();
+        try (var server = CodexAppServer.openManaged(projectDir)) {
+            var params = threadParams(session);
+            var thread = CodexAppServer.object(server.request("thread/read", params), "thread");
+            if (!session.id().equals(string(thread, "id"))) {
+                throw new IOException("Codex did not return the selected session.");
+            }
+            if ("paginated".equals(string(thread, "historyMode"))) {
+                readPagedTurns(server, params, indicator, consumer);
+            } else {
+                params.addProperty("includeTurns", true);
+                var response = initialHistory(server, "thread/read", params);
+                if (response != null) {
+                    var saved = CodexAppServer.object(response, "thread");
+                    for (var turn : historyArray(saved, "turns")) {
+                        indicator.checkCanceled();
+                        consumer.accept(turn.getAsJsonObject());
+                    }
+                }
+            }
+            return thread;
+        }
+    }
+
+    private static void readPagedTurns(CodexAppServer server, JsonObject params, ProgressIndicator indicator,
+                                       SavedTurnConsumer consumer) throws IOException {
+        params.addProperty("itemsView", "full");
+        params.addProperty("sortDirection", "desc");
+        params.addProperty("limit", 1);
+        var response = initialHistory(server, "thread/turns/list", params);
+        if (response == null) return;
+        var latest = historyArray(response, "data");
+        if (latest.isEmpty()) return;
+
+        // Keep the version of the active turn that was saved when the read started.
+        var lastTurn = latest.get(0).getAsJsonObject();
+        var lastId = string(lastTurn, "id");
+        if (lastId.isEmpty()) throw new IOException("Codex returned a turn without an ID.");
+        params.addProperty("sortDirection", "asc");
+        params.addProperty("limit", 5);
+        var cursors = new HashSet<String>();
+        JsonObject page;
+        do {
+            indicator.checkCanceled();
+            page = server.request("thread/turns/list", params);
+            for (var value : historyArray(page, "data")) {
+                indicator.checkCanceled();
+                var turn = value.getAsJsonObject();
+                if (lastId.equals(string(turn, "id"))) {
+                    consumer.accept(lastTurn);
+                    return;
+                }
+                consumer.accept(turn);
+            }
+        } while (nextPage(params, page, cursors));
+        throw new IOException("The saved session changed during export. Try exporting it again.");
+    }
+
+    private static JsonObject initialHistory(CodexAppServer server, String method, JsonObject params) throws IOException {
+        try {
+            return server.request(method, params);
+        } catch (IOException error) {
+            if (error.getMessage() != null && error.getMessage().contains("not materialized")) return null;
+            throw error;
+        }
+    }
+
+    static JsonArray historyArray(JsonObject object, String field) throws IOException {
+        if (object != null && object.get(field) instanceof JsonArray values) return values;
+        throw new IOException("Codex returned incomplete session history (missing " + field + ").");
+    }
+
     static void setArchived(Path projectDir, Session session) throws IOException {
         change(projectDir, session, session.archived() ? "thread/unarchive" : "thread/archive");
     }

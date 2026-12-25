@@ -2,19 +2,19 @@
 
 Chat with Codex in a dedicated JetBrains tool window through the Agent Client Protocol (ACP). Use OpenAI or an Ollama server, review file changes in the IDE, and continue the same conversation in the embedded Codex CLI.
 
-## What's new in 0.0.4
+## What's new in 0.0.5
 
-- **ACP 2.17.0 compatibility.** Install adapter 2.17.0 from the **ACP** version menu.
-- **Request progress and retry.** The chat shows the current stage and elapsed time. Eligible OpenAI requests offer **Reconnect and retry** after 45 seconds without model or tool activity.
-- **Idle OpenAI chats.** When you send the next message after 15 minutes of inactivity, the plugin refreshes an eligible saved conversation before sending.
-- **Screenshots on Linux X11.** Region selection and cropping handle fractional display scaling across monitors. Screenshots can use FFmpeg's X11 capture to avoid partial black frames.
+- **ACP 2.18.0 compatibility.** Install adapter 2.18.0 from the **ACP** version menu.
+- **Session export.** Save a chat from **Codex History** as a TXT transcript or a ZIP with recorded events, session metadata, and available attachments.
+- **Drag-and-drop attachments.** Drop images and MP4 files directly into the composer.
+- **Requests journal.** The initial layout makes room for all table columns.
 
 ## Chat and attachments
 
 - Start with **New Chat** or reopen a saved conversation. Responses stream in Markdown alongside plans, tool activity, and command output when the agent supplies them. Stop an active response from the composer or use **Jump to latest message** to return to the bottom of the transcript.
 - The progress indicator shows elapsed time and stages such as **Preparing request**, **Waiting for response**, **Thinking**, and **Using tools**. After 15 minutes of inactivity in an open, saved OpenAI chat, the plugin refreshes the idle session before sending the next message. It skips the refresh while subagents or background terminals are running and keeps the draft if the refresh fails.
 - For OpenAI requests that support rollback, **Reconnect and retry** appears after 45 seconds of waiting for the first response. Clicking it stops the request. The plugin resends the original message and attachments only if the interrupted turn is still the last turn and contains no model or tool activity. A new draft stays in the composer.
-- Attach or paste files and images. Click an image attachment to open it and hover over its label for the full name. Image input requires a model that supports it. Click file references to open the cited location in the editor and reveal the file in the Project view.
+- Attach or paste files and images, or drag images and MP4 files into the composer. Click an image attachment to open it and hover over its label for the full name. Image input requires a model that supports it. Click file references to open the cited location in the editor and reveal the file in the Project view.
 - Type `/` for available slash commands. Press **Enter** to send and **Shift+Enter** for a new line. Drag the handle above the composer to resize it.
 - On Windows, macOS, and Linux, use the microphone button for voice dictation. Right-click it to pick a language or enable auto-detection. Dictation uses the system microphone through Java Sound and requires a ChatGPT sign-in in Codex. The plugin sends the recording to ChatGPT and inserts the transcription into the editable draft.
 
@@ -65,6 +65,7 @@ The context window, automatic compaction threshold, and input-token warning are 
 ## History, branches, and projects
 
 - Open **Codex History** to search by chat title or working directory, reveal archived chats, see providers and branch relationships, or refresh the list. Reopen or fork a saved conversation. Use **Fork Chat** in the tool window to branch the current chat.
+- Use **Export Session** to save a TXT transcript or a ZIP with the transcript, recorded events, session metadata, and available attachments.
 - Rename, archive, restore, or permanently delete chats. Deleting a branch can include its descendants after confirmation. Use **Change Source Dir** to change a chat's working folder or recover a chat whose previous folder is missing.
 - Use **New Project** to create a Codex project with one or more source folders. Rename or delete a project, replace a source folder, or start a chat in one of its folders. Toggle **Group by project** and move chats into or out of a project through the context menu or by dragging them between groups.
 
@@ -72,7 +73,7 @@ The context window, automatic compaction threshold, and input-token warning are 
 
 - Open **Status** to see the active session, working directory, and available context and token usage. For OpenAI, the panel shows account and workspace details, usage limits and reset times when reported, and sign-in and sign-out actions. For Ollama, it shows server details, model input capabilities, and the model's reported context length when available.
 - With the JetBrains Terminal plugin enabled, choose **Open in Codex CLI** or send `/cli` to open the embedded terminal in the same **Codex ACP** tool window. The CLI resumes the saved conversation in its working folder, carries the configured Ollama model, and preserves the **Read-only** sandbox when selected. Choose **Return to Chat** or exit the terminal to reopen the conversation.
-- The plugin downloads and manages Node.js, the ACP adapter, and Codex CLI on first use. Click the **CLI** or **ACP** version button to see the installed version, check available releases, and install a newer version for new connections. Use **ACP** to select adapter **2.17.0**. The plugin checks compatibility before activating an adapter update and keeps the active version if the update fails. If `CODEX_PATH` points to your own Codex CLI, the plugin displays that version and you update it separately.
+- The plugin downloads and manages Node.js, the ACP adapter, and Codex CLI on first use. Click the **CLI** or **ACP** version button to see the installed version, check available releases, and install a newer version for new connections. Use **ACP** to select adapter **2.18.0**. The plugin checks compatibility before activating an adapter update and keeps the active version if the update fails. If `CODEX_PATH` points to your own Codex CLI, the plugin displays that version and you update it separately.
 - When the IDE finds a compatible Codex ACP plugin update, a blue dot appears beside the **Codex ACP** title. Click it to find the update in the IDE's **Plugins** settings.
 
 ## Build and install

@@ -1269,15 +1269,18 @@ ${signature.replace('startFacts', 'startCommandFacts')}`);
     return cursor !== null && turnId === this.firstTurnId ? { ...cursor, capabilities: {} } : cursor;`);
     source = replaceOnce(source, '      rewindable: false,',
       '      rewindable: !read.thread.ephemeral && read.thread.historyMode === "paginated",');
+    const usesPeerRewind = source.includes('    if (!this.peer.supportsRewind) {');
     const rewindCapability = /^  (supports(?:Air)?SessionRewind)\(\) \{$/m.exec(source);
-    if (!rewindCapability) {
+    if (!usesPeerRewind && !rewindCapability) {
       throw new Error('Installed codex-acp has no compatible session rewind capability');
     }
-    const supportsRewind = `this.${rewindCapability[1]}()`;
+    const supportsRewind = usesPeerRewind ? 'this.peer.supportsRewind' : `this.${rewindCapability[1]}()`;
     // Reasoning and tool generation can start well before the first visible ACP chunk.
-    const observedOutput = '      this.sessionState.promptTokenUsage?.observeModelOutput();';
-    source = replaceOnce(source, observedOutput, observedOutput + `
-      if (this.session.protocolVersion === 1 && this.jetBrainsOutputTurn !== notification.params.turnId) {
+    source = replaceOnce(source,
+      /^      (?:this\.sessionState\.promptTokenUsage|this\.threadTokenUsage\(notification\.params\.threadId\))\?\.observeModelOutput\(\);$/gm,
+      ([observedOutput]) => observedOutput + `
+      if (this.session.protocolVersion === 1 && notification.params.threadId === this.sessionState.sessionId &&
+          this.jetBrainsOutputTurn !== notification.params.turnId) {
         this.jetBrainsOutputTurn = notification.params.turnId;
         await this.session.update({
           sessionUpdate: "session_info_update", _meta: { codexAcpModelOutput: true }
@@ -1331,21 +1334,26 @@ ${signature.replace('startFacts', 'startCommandFacts')}`);
     source = replaceOnce(source, 'turn.status === "inProgress" || previous.status === "inProgress"',
       'turn.status === "inProgress" || previous?.status === "inProgress"');
     source = replaceOnce(source, 'return { turnId, previousTurnId: previous.id };', 'return { turnId, previousTurnId: previous?.id };');
-    source = replaceOnce(source, '  resolveSessionCursorTurn(sessionId, cursorId) {',
-      '  resolveSessionCursorTurn(sessionId, cursorId, allowFirstTurn = false) {');
-    const cursorUpdates = 'this.codexAcpClient.appServerClient, this.turnStartUpdates);';
-    if (source.includes(cursorUpdates)) {
-      source = replaceOnce(source, cursorUpdates, 'this.codexAcpClient.appServerClient, this.turnStartUpdates, allowFirstTurn);');
-    } else {
-      const replayUpdates = 'async (item) => item.type === "userMessage" ? this.replayedUserMessageUpdates(item, this.capabilities) : []';
-      source = replaceOnce(source, replayUpdates + '\n    );', replayUpdates + ',\n      allowFirstTurn\n    );');
+    if (!usesPeerRewind) {
+      source = replaceOnce(source, '  resolveSessionCursorTurn(sessionId, cursorId) {',
+        '  resolveSessionCursorTurn(sessionId, cursorId, allowFirstTurn = false) {');
+      const cursorUpdates = 'this.codexAcpClient.appServerClient, this.turnStartUpdates);';
+      if (source.includes(cursorUpdates)) {
+        source = replaceOnce(source, cursorUpdates, 'this.codexAcpClient.appServerClient, this.turnStartUpdates, allowFirstTurn);');
+      } else {
+        const replayUpdates = 'async (item) => item.type === "userMessage" ? this.replayedUserMessageUpdates(item, this.capabilities) : []';
+        source = replaceOnce(source, replayUpdates + '\n    );', replayUpdates + ',\n      allowFirstTurn\n    );');
+      }
     }
+    const resolveRewindCursor = usesPeerRewind
+      ? 'resolveCursorTurn(cursorId, sessionId, this.codexAcpClient.appServerClient, this.turnStartUpdates'
+      : 'this.resolveSessionCursorTurn(sessionId, cursorId';
     const rewindCall = '    return await this.runWithProcessCheck(() => rewindSession(params, {';
     source = replaceOnce(source, rewindCall, '    let remainingTurns;\n' + rewindCall);
     source = replaceOnce(source,
-      '      resolveCursorTurn: (cursorId) => this.resolveSessionCursorTurn(sessionId, cursorId),',
+      `      resolveCursorTurn: (cursorId) => ${resolveRewindCursor}),`,
       `      resolveCursorTurn: async (cursorId) => {
-        const target = await this.resolveSessionCursorTurn(sessionId, cursorId, true);
+        const target = await ${resolveRewindCursor}, true);
         if (params.jetBrainsRetry) {
           // Check under the rewind reservation. A late tool call or another turn must never be replayed.
           const { data: [last] } = await this.codexAcpClient.appServerClient.threadTurnsList({
@@ -1394,7 +1402,7 @@ ${signature.replace('startFacts', 'startCommandFacts')}`);
     }, client);
   }
   async jetBrainsRetryRewind(params) {
-    const rewind = this.airRewindSession ?? this.rewindSession;
+    const rewind = ${usesPeerRewind ? 'this.startSessionRewind' : 'this.airRewindSession ?? this.rewindSession'};
     return await rewind.call(this, { ...params, jetBrainsRetry: true });
   }
   async jetBrainsReadSettings({ cwd }) {
@@ -1594,12 +1602,24 @@ ${signature.replace('startFacts', 'startCommandFacts')}`);
     params = jetBrainsInitialOptions(params, true);${projectCwd}
     if (this.providerUpdate !== null) {`);
   if (usesJetBrainsPlugin) {
-    source = replaceOnce(source,
-      /^  async resumeSession\(params\) \{\n(    return this\.trackExistingSessionOpen[^\n]*this\.resumeSessionOnce\(params\)[^\n]*this\.resumeSessionOnce\(params\)[^\n]*)\n  \}\n  async resumeSessionOnce\(params\) \{$/gm,
-      ([, resume]) => `  async resumeSession(params, requireWriter = false) {
+    const trackedResume = `  async resumeSession(params) {
+    logger.log("Resuming session...", { sessionId: params.sessionId });
+    const [sessionId, modelState, modeState] = await this.trackExistingSessionOpen(params, () => this.getOrCreateSession(params));`;
+    if (source.includes(trackedResume)) {
+      source = replaceOnce(source, trackedResume, `  async resumeSession(params, requireWriter = false) {
+    return this.trackExistingSessionOpen(params, () => this.resumeSessionOnce(params, requireWriter));
+  }
+  async resumeSessionOnce(params, requireWriter) {
+    logger.log("Resuming session...", { sessionId: params.sessionId });
+    const [sessionId, modelState, modeState] = await this.getOrCreateSession(params);`);
+    } else {
+      source = replaceOnce(source,
+        /^  async resumeSession\(params\) \{\n(    return this\.trackExistingSessionOpen[^\n]*this\.resumeSessionOnce\(params\)[^\n]*this\.resumeSessionOnce\(params\)[^\n]*)\n  \}\n  async resumeSessionOnce\(params\) \{$/gm,
+        ([, resume]) => `  async resumeSession(params, requireWriter = false) {
 ${resume.replaceAll('this.resumeSessionOnce(params)', 'this.resumeSessionOnce(params, requireWriter)')}
   }
   async resumeSessionOnce(params, requireWriter) {`);
+    }
     source = replaceOnce(source, `    logger.log("Resuming session...", { sessionId: params.sessionId });
     const [sessionId, modelState, modeState] = await this.getOrCreateSession(params);`, `    logger.log("Resuming session...", { sessionId: params.sessionId });
     let restored;
@@ -1662,13 +1682,12 @@ ${resume.replaceAll('this.resumeSessionOnce(params)', 'this.resumeSessionOnce(pa
     jetBrainsPendingResumes.get(this)?.delete(params.sessionId);
     jetBrainsUnsentPrompts.clear(this, params.sessionId);
     await pending?.attach?.catch(() => {});`);
-    source = replaceOnce(source, `  captureSessionSetupPublication(sessionId) {
+    const captureSetup = `  captureSessionSetupPublication(sessionId) {
     const session = this.sessions.get(sessionId);
-    const release = this.clientDelivery.captureSessionSetupRelease(sessionId);
-    return async () => {
-      release();`, `  captureSessionSetupPublication(sessionId) {
-    const session = this.sessions.get(sessionId);
-    const release = this.clientDelivery.captureSessionSetupRelease(sessionId);
+    const release = this.clientDelivery.captureSessionSetupRelease(sessionId);`;
+    source = replaceOnce(source,
+      new RegExp(RegExp.escape(captureSetup + '\n    return ') + '(?:async )?' + RegExp.escape('() => {\n      release();'), 'g'),
+      captureSetup + `
     return async () => {
       release();
       const notice = this.sessions.has(sessionId) ? void 0 : jetBrainsPendingResumes.get(this)?.get(sessionId)?.notice;
@@ -1763,12 +1782,21 @@ ${resume.replaceAll('this.resumeSessionOnce(params)', 'this.resumeSessionOnce(pa
     }
     const clearing = sessionState.promptSuggestions?.clear();`);
   // Clear queued prompts only on the successful command path, after any cancellation check.
-  source = replaceOnce(source, `        return {
+  const commandResponse = `        if (!commandResult.turnCompleted && activePrompt.interactionSignal.aborted) {
+          return cancelledPromptResponse();
+        }
+        return this.promptResponse(sessionState);`;
+  if (source.includes(commandResponse)) {
+    source = replaceOnce(source, commandResponse,
+      commandResponse.replace('        return this.promptResponse', '        pending?.clear();\n        return this.promptResponse'));
+  } else {
+    source = replaceOnce(source, `        return {
           stopReason: "end_turn",
           usage: this.buildPromptUsage(sessionState)`, `        pending?.clear();
         return {
           stopReason: "end_turn",
           usage: this.buildPromptUsage(sessionState)`);
+  }
 
   source = replaceOnce(source, `  return patch.hunks.map((hunk) => {
     const { oldText, newText } = hunkTexts(hunk.lines);

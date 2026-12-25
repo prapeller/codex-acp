@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.0.5
+
+### Added
+
+- Export a saved chat from **Codex History** as a TXT transcript or a ZIP with its transcript, recorded events, session metadata, and available attachments.
+- Drag images and MP4 files directly into the chat composer.
+
+### Fixed
+
+- Managed ACP updates can activate adapter 2.18.0. The launcher supports its session rewind, interrupted-request retry, and saved-chat resume paths.
+- The **Requests** journal opens with enough room for its table columns.
+- The MP4 audio transcription prompt points to **Status → Sign In** in an OpenAI chat.
+
 ## 0.0.4
 
 ### Added

@@ -88,7 +88,7 @@ final class ChatGptDictation {
                 .header("Authorization", "Bearer " + token)
                 .header("Content-Type", "multipart/form-data; boundary=" + boundary)
                 .header("Accept", "application/json")
-                .header("User-Agent", "codex-acp-jetbrains/0.0.4")
+                .header("User-Agent", "codex-acp-jetbrains/0.0.5")
                 .POST(HttpRequest.BodyPublishers.ofByteArray(body.toByteArray()))
                 .build();
         var response = send(request, indicator);
